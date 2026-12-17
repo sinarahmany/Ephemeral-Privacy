@@ -209,8 +209,10 @@ async fn trigger_manual_chaff_burst(
 async fn trigger_panic(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
     tray: State<'_, Arc<ManagedTray>>,
 ) -> Result<String, String> {
+    doh_pool.clear_cache().await;
     let msg = execute_panic_killswitch(state.inner().clone()).await?;
     if let Ok(guard) = tray.0.lock() {
         if let Some(ref ctrl) = *guard {
@@ -219,6 +221,49 @@ async fn trigger_panic(
     }
     let _ = app.emit("privacy-state-changed", ());
     Ok(msg)
+}
+
+#[tauri::command]
+fn get_allowlist_domains() -> Vec<String> {
+    crate::dns::sinkhole::list_allowlist_domains()
+}
+
+#[tauri::command]
+async fn add_allowlist_domain(
+    domain: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<String>, String> {
+    let added = crate::dns::sinkhole::add_allowlist_domain(&domain)?;
+    doh_pool.clear_cache().await;
+    state
+        .log_event(
+            "CONFIG_CHANGE",
+            "Added Site Exception (Allowlist)",
+            &format!("Allowed '{}' & subdomains through ad/tracker filter (RAM only).", added),
+            &added,
+        )
+        .await;
+    Ok(crate::dns::sinkhole::list_allowlist_domains())
+}
+
+#[tauri::command]
+async fn remove_allowlist_domain(
+    domain: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<String>, String> {
+    crate::dns::sinkhole::remove_allowlist_domain(&domain);
+    doh_pool.clear_cache().await;
+    state
+        .log_event(
+            "CONFIG_CHANGE",
+            "Removed Site Exception (Allowlist)",
+            &format!("Restored default tracker filtering for '{}'.", domain),
+            &domain,
+        )
+        .await;
+    Ok(crate::dns::sinkhole::list_allowlist_domains())
 }
 
 #[tauri::command]
@@ -320,7 +365,10 @@ pub fn run() {
             restore_pii_prompt,
             get_os_telemetry_list,
             run_privacy_audit,
-            get_hardware_status
+            get_hardware_status,
+            get_allowlist_domains,
+            add_allowlist_domain,
+            remove_allowlist_domain
         ])
         .setup(move |app| {
             // Initialize Menu Bar / System Tray Companion

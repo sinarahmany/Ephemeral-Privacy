@@ -371,15 +371,31 @@ mod macos {
         }
     }
 
-    fn is_apple_silicon_cam_active_ioreg() -> bool {
-        for svc in ["AppleH13CamIn", "AppleH14CamIn", "AppleH15CamIn", "AppleH16CamIn"] {
-            if let Ok(out) = Command::new("ioreg").args(["-rn", svc]).output() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if text.contains("\"FrontCameraActive\" = Yes")
-                    || text.contains("\"FrontCameraStreaming\" = Yes")
-                {
-                    return true;
+    fn detected_apple_silicon_cam_service() -> Option<&'static str> {
+        static DETECTED_SVC: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+        *DETECTED_SVC.get_or_init(|| {
+            for svc in ["AppleH13CamIn", "AppleH14CamIn", "AppleH15CamIn", "AppleH16CamIn"] {
+                if let Ok(out) = Command::new("ioreg").args(["-rn", svc]).output() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if text.contains(svc) {
+                        return Some(svc);
+                    }
                 }
+            }
+            None
+        })
+    }
+
+    fn is_apple_silicon_cam_active_ioreg() -> bool {
+        let Some(svc) = detected_apple_silicon_cam_service() else {
+            return false;
+        };
+        if let Ok(out) = Command::new("ioreg").args(["-rn", svc]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("\"FrontCameraActive\" = Yes")
+                || text.contains("\"FrontCameraStreaming\" = Yes")
+            {
+                return true;
             }
         }
         false

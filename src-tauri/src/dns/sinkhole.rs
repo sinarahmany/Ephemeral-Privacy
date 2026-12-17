@@ -77,6 +77,12 @@ pub const EXTRA_TRACKER_PATTERNS: &[&str] = &[
     "adtrafficquality.google",
     "fundingchoicesmessages.google.com",
     "imasdk.googleapis.com",
+    // Meta / Social / Search Conversion Pixels & SDKs
+    "connect.facebook.net",
+    "bat.bing.com",
+    "ads.reddit.com",
+    "events.reddit.com",
+    "ct.pinterest.com",
     // Adobe Experience Cloud, Tag Manager & CNAME Cloaking Roots
     "adobedtm.com",
     "adobedc.net",
@@ -230,9 +236,83 @@ static DYNAMIC_BLOCKLIST: std::sync::OnceLock<std::sync::RwLock<std::collections
     std::sync::OnceLock::new();
 static DYNAMIC_RULE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static CUSTOM_ALLOWLIST: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
 
 fn dynamic_blocklist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
     DYNAMIC_BLOCKLIST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+fn custom_allowlist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
+    CUSTOM_ALLOWLIST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+fn normalize_domain_input(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = trimmed.split('/').next().unwrap_or(trimmed);
+    let host = host.split(':').next().unwrap_or(host);
+    let clean = host
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.len() >= 3 && clean.contains('.') && !clean.contains(' ') {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+pub fn add_allowlist_domain(raw: &str) -> Result<String, String> {
+    let clean = normalize_domain_input(raw).ok_or_else(|| "Enter a valid domain like example.com".to_string())?;
+    if let Ok(mut guard) = custom_allowlist().write() {
+        guard.insert(clean.clone());
+    }
+    Ok(clean)
+}
+
+pub fn remove_allowlist_domain(raw: &str) -> bool {
+    let Some(clean) = normalize_domain_input(raw) else {
+        return false;
+    };
+    custom_allowlist()
+        .write()
+        .map(|mut guard| guard.remove(&clean))
+        .unwrap_or(false)
+}
+
+pub fn list_allowlist_domains() -> Vec<String> {
+    let mut items: Vec<String> = custom_allowlist()
+        .read()
+        .map(|guard| guard.iter().cloned().collect())
+        .unwrap_or_default();
+    items.sort();
+    items
+}
+
+pub fn is_allowlisted(clean: &str) -> bool {
+    let Ok(guard) = custom_allowlist().read() else {
+        return false;
+    };
+    if guard.is_empty() {
+        return false;
+    }
+    let mut suffix = clean;
+    loop {
+        if !suffix.contains('.') {
+            break;
+        }
+        if guard.contains(suffix) {
+            return true;
+        }
+        match suffix.find('.') {
+            Some(dot_idx) => suffix = &suffix[dot_idx + 1..],
+            None => break,
+        }
+    }
+    false
 }
 
 static UNIQUE_STATIC_RULE_COUNT: LazyLock<usize> = LazyLock::new(|| {
@@ -292,7 +372,7 @@ fn match_dynamic_domain(clean: &str) -> Option<String> {
 /// Checks whether a domain belongs to a known ad, tracker, or first-party CNAME cloak.
 pub fn is_tracker(domain: &str) -> Option<&'static str> {
     let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if clean.is_empty() {
+    if clean.is_empty() || is_allowlisted(&clean) {
         return None;
     }
 
@@ -314,7 +394,7 @@ pub fn is_tracker(domain: &str) -> Option<&'static str> {
 /// Same policy check as `is_tracker`, returning the exact matched domain rule for live logs.
 pub fn match_tracker(domain: &str) -> Option<String> {
     let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if clean.is_empty() {
+    if clean.is_empty() || is_allowlisted(&clean) {
         return None;
     }
 
@@ -469,6 +549,18 @@ mod extended_sinkhole_tests {
     use super::*;
 
     #[test]
+    fn test_allowlist_overrides_tracker_blocking() {
+        assert!(is_tracker("bat.bing.com").is_some());
+        let added = add_allowlist_domain("https://bat.bing.com/bat.js").unwrap();
+        assert_eq!(added, "bat.bing.com");
+        assert!(is_tracker("bat.bing.com").is_none());
+        assert!(match_tracker("sub.bat.bing.com").is_none());
+        assert!(list_allowlist_domains().contains(&"bat.bing.com".to_string()));
+        assert!(remove_allowlist_domain("bat.bing.com"));
+        assert!(is_tracker("bat.bing.com").is_some());
+    }
+
+    #[test]
     fn test_globalnews_trackers_blocked_without_false_positives() {
         let blocked = [
             "www.googletagservices.com",
@@ -486,6 +578,9 @@ mod extended_sinkhole_tests {
             "sb.scorecardresearch.com",
             "stats.wp.com",
             "securepubads.g.doubleclick.net",
+            "connect.facebook.net",
+            "bat.bing.com",
+            "ads.reddit.com",
         ];
         for host in blocked {
             assert!(

@@ -4,10 +4,12 @@ use rand::seq::IndexedRandom;
 use reqwest::Client;
 use simple_dns::rdata::RData;
 use simple_dns::{Name, Packet, PacketFlag, Question, CLASS, QCLASS, QTYPE, RCODE, TYPE};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 
 #[derive(Clone, Debug)]
 pub struct UpstreamResolver {
@@ -68,12 +70,21 @@ impl std::fmt::Display for ResolveError {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedResolution {
+    ips: Vec<IpAddr>,
+    used_odoh: bool,
+    route_name: &'static str,
+    expires_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct DohPool {
     client: Client,
     pub fp_pool: FingerprintPool,
     pub odoh: OdohClient,
     rr_index: Arc<AtomicUsize>,
+    ip_cache: Arc<RwLock<HashMap<(String, bool), CachedResolution>>>,
 }
 
 /// Validates that a raw DNS wire response parses cleanly and is not a resolver error
@@ -105,7 +116,13 @@ impl DohPool {
             fp_pool,
             odoh,
             rr_index: Arc::new(AtomicUsize::new(0)),
+            ip_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Clears the volatile RAM DNS cache (e.g. on panic reset or filter updates).
+    pub async fn clear_cache(&self) {
+        self.ip_cache.write().await.clear();
     }
 
     /// Selects the next resolver in round-robin fashion for decorrelation
@@ -213,7 +230,7 @@ impl DohPool {
         use_odoh: bool,
         ja3_shuffle: bool,
         block_trackers: bool,
-    ) -> Result<(Vec<IpAddr>, bool, &'static str), ResolveError> {
+    ) -> Result<(Vec<IpAddr>, bool, &'static str, u64), ResolveError> {
         let name = Name::new(clean).map_err(|e| ResolveError::Failed(e.to_string()))?;
         let mut query = Packet::new_query(rand::random());
         query.set_flags(PacketFlag::RECURSION_DESIRED);
@@ -256,18 +273,27 @@ impl DohPool {
 
         let parsed = Packet::parse(&resp_bytes).map_err(|e| ResolveError::Failed(e.to_string()))?;
         let mut ips = Vec::new();
+        let mut min_ttl: Option<u32> = None;
         for ans in &parsed.answers {
             match &ans.rdata {
-                RData::A(a) => ips.push(IpAddr::V4(std::net::Ipv4Addr::from(a.address))),
-                RData::AAAA(aaaa) => ips.push(IpAddr::V6(std::net::Ipv6Addr::from(aaaa.address))),
+                RData::A(a) => {
+                    ips.push(IpAddr::V4(std::net::Ipv4Addr::from(a.address)));
+                    min_ttl = Some(min_ttl.map_or(ans.ttl, |t| t.min(ans.ttl)));
+                }
+                RData::AAAA(aaaa) => {
+                    ips.push(IpAddr::V6(std::net::Ipv6Addr::from(aaaa.address)));
+                    min_ttl = Some(min_ttl.map_or(ans.ttl, |t| t.min(ans.ttl)));
+                }
                 _ => {}
             }
         }
 
-        Ok((ips, used_odoh, route_name))
+        let ttl_secs = min_ttl.unwrap_or(60).clamp(30, 300) as u64;
+        Ok((ips, used_odoh, route_name, ttl_secs))
     }
 
-    /// Resolves all A and fallback AAAA IPs via ODoH/DoH while enforcing real-time CNAME tracker inspection.
+    /// Resolves all A and fallback AAAA IPs via ODoH/DoH while enforcing real-time CNAME tracker inspection
+    /// and caching verified results in volatile RAM respecting DNS TTL (30s–300s).
     pub async fn resolve_ips_verified(
         &self,
         domain: &str,
@@ -280,12 +306,22 @@ impl DohPool {
             return Ok((vec![ip], false, "Direct IP"));
         }
 
-        let (mut ips, mut used_odoh, mut route_name) = self
+        let cache_key = (clean.to_ascii_lowercase(), use_odoh);
+        {
+            let cache = self.ip_cache.read().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                if Instant::now() < entry.expires_at {
+                    return Ok((entry.ips.clone(), entry.used_odoh, entry.route_name));
+                }
+            }
+        }
+
+        let (mut ips, mut used_odoh, mut route_name, mut ttl_secs) = self
             .query_record_ips_verified(clean, TYPE::A, use_odoh, ja3_shuffle, block_trackers)
             .await?;
 
         if ips.is_empty() {
-            if let Ok((v6_ips, v6_odoh, v6_route)) = self
+            if let Ok((v6_ips, v6_odoh, v6_route, v6_ttl)) = self
                 .query_record_ips_verified(clean, TYPE::AAAA, use_odoh, ja3_shuffle, block_trackers)
                 .await
             {
@@ -293,12 +329,33 @@ impl DohPool {
                     ips = v6_ips;
                     used_odoh = v6_odoh;
                     route_name = v6_route;
+                    ttl_secs = v6_ttl;
                 }
             }
         }
 
         if ips.is_empty() {
             return Err(ResolveError::Failed(format!("No IP address found for {}", clean)));
+        }
+
+        {
+            let mut cache = self.ip_cache.write().await;
+            if cache.len() >= 1024 {
+                let now = Instant::now();
+                cache.retain(|_, v| v.expires_at > now);
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                cache_key,
+                CachedResolution {
+                    ips: ips.clone(),
+                    used_odoh,
+                    route_name,
+                    expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                },
+            );
         }
 
         Ok((ips, used_odoh, route_name))

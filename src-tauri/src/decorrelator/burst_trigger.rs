@@ -3,31 +3,64 @@ use crate::dns::doh_pool::DohPool;
 use crate::state::{AppState, ChaffIntensity};
 use rand::RngExt;
 use simple_dns::{Name, Packet, PacketFlag, Question, CLASS, QTYPE, TYPE};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 
 pub struct DecorrelatorEngine {
     state: Arc<AppState>,
     doh_pool: DohPool,
+    last_auto_burst_ms: AtomicU64,
+    concurrency_limit: Arc<Semaphore>,
 }
 
 impl DecorrelatorEngine {
     pub fn new(state: Arc<AppState>, doh_pool: DohPool) -> Self {
-        Self { state, doh_pool }
+        Self {
+            state,
+            doh_pool,
+            last_auto_burst_ms: AtomicU64::new(0),
+            concurrency_limit: Arc::new(Semaphore::new(4)),
+        }
     }
 
     /// Called whenever a genuine query is detected.
     /// Intersperses synthetic, realistic "chaff" queries across multiple upstream resolvers with randomized delays.
-    pub fn trigger_chaff_burst(&self, _trigger_source: &str, _real_domain: &str) {
+    /// Automatic bursts are cooldown-gated (2.5s) and concurrency-capped so page loads never flood DNS pools.
+    pub fn trigger_chaff_burst(&self, trigger_source: &str, _real_domain: &str) {
         if !self.state.chaff_enabled.load(Ordering::Relaxed) {
             return;
         }
+
+        let is_manual = matches!(trigger_source, "MANUAL" | "TRAY_MANUAL");
+        if !is_manual {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let prev = self.last_auto_burst_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) < 2500 {
+                return;
+            }
+            if self
+                .last_auto_burst_ms
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let Ok(permit) = self.concurrency_limit.clone().try_acquire_owned() else {
+            return;
+        };
 
         let state = self.state.clone();
         let doh_pool = self.doh_pool.clone();
 
         tauri::async_runtime::spawn(async move {
+            let _permit = permit;
             let intensity = {
                 let guard = state.chaff_intensity.read().await;
                 guard.clone()

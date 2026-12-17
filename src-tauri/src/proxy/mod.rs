@@ -90,6 +90,7 @@ impl ProxyServer {
             let state = self.state.clone();
             let decorrelator = self.decorrelator.clone();
             let doh_pool = self.doh_pool.clone();
+            let _ = stream.set_nodelay(true);
             tokio::spawn(async move {
                 let _ = handle_client(stream, client_addr, state, decorrelator, doh_pool).await;
             });
@@ -156,6 +157,7 @@ async fn connect_with_doh(
                 let addr = SocketAddr::new(ip, port);
                 match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
                     Ok(Ok(s)) => {
+                        let _ = s.set_nodelay(true);
                         if used_odoh {
                             state.odoh_queries_relayed.fetch_add(1, Ordering::Relaxed);
                             state

@@ -135,6 +135,11 @@
   let testUrlCleaned = $state<string | null>(null);
   let copiedUrl = $state(false);
 
+  // Site Exceptions (RAM-only allowlist)
+  let allowlistDomains = $state<string[]>([]);
+  let allowlistInput = $state("");
+  let allowlistError = $state("");
+
   let filteredEvents = $derived.by(() => {
     if (eventFilter === "alerts") {
       return recentEvents.filter((ev) =>
@@ -331,11 +336,42 @@
     }
   }
 
+  async function loadAllowlist() {
+    try {
+      allowlistDomains = await invoke<string[]>("get_allowlist_domains");
+    } catch (e) {
+      console.error("Failed loading allowlist:", e);
+    }
+  }
+
+  async function handleAddAllowlist() {
+    allowlistError = "";
+    const raw = allowlistInput.trim();
+    if (!raw) return;
+    try {
+      allowlistDomains = await invoke<string[]>("add_allowlist_domain", { domain: raw });
+      allowlistInput = "";
+      await fetchStatus();
+    } catch (e) {
+      allowlistError = typeof e === "string" ? e : "Could not add domain.";
+    }
+  }
+
+  async function handleRemoveAllowlist(domain: string) {
+    try {
+      allowlistDomains = await invoke<string[]>("remove_allowlist_domain", { domain });
+      await fetchStatus();
+    } catch (e) {
+      console.error("Failed removing allowlist domain:", e);
+    }
+  }
+
   onMount(() => {
     fetchStatus();
     runSandboxRedact();
     runUrlCleaner();
     loadTelemetry();
+    loadAllowlist();
 
     let unlisten: (() => void) | undefined;
     listen("privacy-state-changed", () => {
@@ -936,6 +972,51 @@
                   <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.minimize_to_tray ? 'translate-x-5' : ''}"></span>
                 </button>
               </div>
+            </div>
+          </div>
+
+          <!-- Group 4: Site Exceptions (RAM-Only Allowlist) -->
+          <div class="space-y-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400 px-1">Site Exceptions (RAM Allowlist)</h2>
+            <div class="bg-[#0b0f14] border border-white/[0.07] rounded-xl p-5 space-y-3.5">
+              <p class="text-xs text-zinc-400 leading-relaxed">
+                If a site breaks under strict ad/tracker rules, add its domain here to bypass filtering for this session (never saved to disk).
+              </p>
+              <div class="flex gap-2.5">
+                <input
+                  type="text"
+                  bind:value={allowlistInput}
+                  onkeydown={(e) => e.key === "Enter" && handleAddAllowlist()}
+                  placeholder="e.g. bank.example.com"
+                  aria-label="Domain to allowlist"
+                  class="flex-1 bg-[#050709] border border-white/[0.08] rounded-lg px-3.5 py-2 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 select-text"
+                />
+                <button
+                  onclick={handleAddAllowlist}
+                  class="px-4 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-medium text-emerald-300 transition-colors shrink-0"
+                >
+                  Allow Domain
+                </button>
+              </div>
+              {#if allowlistError}
+                <p class="text-[11px] text-rose-400">{allowlistError}</p>
+              {/if}
+              {#if allowlistDomains.length > 0}
+                <div class="flex flex-wrap gap-2 pt-1">
+                  {#each allowlistDomains as dom (dom)}
+                    <span class="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#050709] border border-white/[0.08] text-xs font-mono text-zinc-300">
+                      {dom}
+                      <button
+                        onclick={() => handleRemoveAllowlist(dom)}
+                        aria-label={`Remove ${dom} from allowlist`}
+                        class="text-zinc-500 hover:text-rose-400 transition-colors"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
             </div>
           </div>
         </div>

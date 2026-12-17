@@ -52,6 +52,7 @@ pub struct OdohClient {
     fallback_client: Client,
     fp_pool: FingerprintPool,
     configs: Arc<RwLock<HashMap<String, CachedTargetConfig>>>,
+    route_cooldowns: Arc<RwLock<HashMap<&'static str, Instant>>>,
     rr_index: Arc<AtomicUsize>,
 }
 
@@ -67,6 +68,7 @@ impl OdohClient {
             fallback_client,
             fp_pool,
             configs: Arc::new(RwLock::new(HashMap::new())),
+            route_cooldowns: Arc::new(RwLock::new(HashMap::new())),
             rr_index: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -204,21 +206,49 @@ impl OdohClient {
         Ok((msg, route.name))
     }
 
-    /// Executes an RFC 9230 Oblivious DoH DNS lookup across available Relay -> Target pairs with failover.
+    /// Executes an RFC 9230 Oblivious DoH DNS lookup across healthy Relay -> Target pairs.
+    /// Unhealthy routes are circuit-broken for 5 minutes so repeat lookups don't stall on dead relays.
     pub async fn query_odoh(
         &self,
         raw_dns_packet: &[u8],
         ja3_shuffle: bool,
     ) -> Result<(Vec<u8>, &'static str), String> {
+        let now = Instant::now();
         let start = self.rr_index.fetch_add(1, Ordering::Relaxed) % ODOH_ROUTES.len();
+
+        let healthy_indices: Vec<usize> = {
+            let cooldowns = self.route_cooldowns.read().await;
+            (0..ODOH_ROUTES.len())
+                .map(|offset| (start + offset) % ODOH_ROUTES.len())
+                .filter(|&idx| {
+                    cooldowns
+                        .get(ODOH_ROUTES[idx].name)
+                        .map_or(true, |&until| now >= until)
+                })
+                .collect()
+        };
+
+        // If all routes are cooling down (e.g. brief offline period), probe from `start` so recovery is automatic
+        let candidates: Vec<usize> = if healthy_indices.is_empty() {
+            vec![start]
+        } else {
+            healthy_indices
+        };
+
         let mut last_err = String::new();
 
-        for offset in 0..ODOH_ROUTES.len() {
-            let route = &ODOH_ROUTES[(start + offset) % ODOH_ROUTES.len()];
+        for idx in candidates {
+            let route = &ODOH_ROUTES[idx];
             match self.query_odoh_route(route, raw_dns_packet, ja3_shuffle).await {
-                Ok(res) => return Ok(res),
+                Ok(res) => {
+                    let mut cooldowns = self.route_cooldowns.write().await;
+                    cooldowns.remove(route.name);
+                    return Ok(res);
+                }
                 Err(e) => {
                     last_err = e;
+                    let mut cooldowns = self.route_cooldowns.write().await;
+                    cooldowns.insert(route.name, Instant::now() + Duration::from_secs(300));
                 }
             }
         }
