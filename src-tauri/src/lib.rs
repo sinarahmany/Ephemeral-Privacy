@@ -267,6 +267,62 @@ async fn remove_allowlist_domain(
 }
 
 #[tauri::command]
+fn get_custom_blocklist_domains() -> Vec<String> {
+    crate::dns::sinkhole::list_custom_block_domains()
+}
+
+#[tauri::command]
+async fn add_custom_block_domain(
+    domain: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<String>, String> {
+    let added = crate::dns::sinkhole::add_custom_block_domain(&domain)?;
+    doh_pool.clear_cache().await;
+    state.blocklist_rules.store(
+        crate::dns::sinkhole::total_blocklist_rules() as u64,
+        Ordering::Relaxed,
+    );
+    state
+        .log_event(
+            "CONFIG_CHANGE",
+            "Added Custom Block Rule",
+            &format!("Blocking '{}' & subdomains in RAM sinkhole.", added),
+            &added,
+        )
+        .await;
+    Ok(crate::dns::sinkhole::list_custom_block_domains())
+}
+
+#[tauri::command]
+async fn remove_custom_block_domain(
+    domain: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<String>, String> {
+    crate::dns::sinkhole::remove_custom_block_domain(&domain);
+    doh_pool.clear_cache().await;
+    state.blocklist_rules.store(
+        crate::dns::sinkhole::total_blocklist_rules() as u64,
+        Ordering::Relaxed,
+    );
+    state
+        .log_event(
+            "CONFIG_CHANGE",
+            "Removed Custom Block Rule",
+            &format!("Removed '{}' from custom RAM blocklist.", domain),
+            &domain,
+        )
+        .await;
+    Ok(crate::dns::sinkhole::list_custom_block_domains())
+}
+
+#[tauri::command]
+async fn refresh_blocklists_now(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
+    crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await
+}
+
+#[tauri::command]
 fn sanitize_url_input(raw: String) -> Option<String> {
     crate::privacy::clipboard::sanitize_url(&raw)
 }
@@ -368,7 +424,11 @@ pub fn run() {
             get_hardware_status,
             get_allowlist_domains,
             add_allowlist_domain,
-            remove_allowlist_domain
+            remove_allowlist_domain,
+            get_custom_blocklist_domains,
+            add_custom_block_domain,
+            remove_custom_block_domain,
+            refresh_blocklists_now
         ])
         .setup(move |app| {
             // Initialize Menu Bar / System Tray Companion

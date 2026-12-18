@@ -135,10 +135,18 @@
   let testUrlCleaned = $state<string | null>(null);
   let copiedUrl = $state(false);
 
-  // Site Exceptions (RAM-only allowlist)
+  // Custom Domain Rules (RAM-only allowlist & blocklist)
+  let ruleMode = $state<"allow" | "block">("allow");
   let allowlistDomains = $state<string[]>([]);
-  let allowlistInput = $state("");
-  let allowlistError = $state("");
+  let customBlockDomains = $state<string[]>([]);
+  let domainRuleInput = $state("");
+  let domainRuleError = $state("");
+  let isRefreshingFilters = $state(false);
+  let filterRefreshNotice = $state("");
+
+  // Browser Hardening Guide (QUIC / WebRTC UDP)
+  let showBrowserHardening = $state(false);
+  let copiedFlag = $state<string | null>(null);
 
   let filteredEvents = $derived.by(() => {
     if (eventFilter === "alerts") {
@@ -336,24 +344,29 @@
     }
   }
 
-  async function loadAllowlist() {
+  async function loadCustomRules() {
     try {
       allowlistDomains = await invoke<string[]>("get_allowlist_domains");
+      customBlockDomains = await invoke<string[]>("get_custom_blocklist_domains");
     } catch (e) {
-      console.error("Failed loading allowlist:", e);
+      console.error("Failed loading custom domain rules:", e);
     }
   }
 
-  async function handleAddAllowlist() {
-    allowlistError = "";
-    const raw = allowlistInput.trim();
+  async function handleAddDomainRule() {
+    domainRuleError = "";
+    const raw = domainRuleInput.trim();
     if (!raw) return;
     try {
-      allowlistDomains = await invoke<string[]>("add_allowlist_domain", { domain: raw });
-      allowlistInput = "";
+      if (ruleMode === "allow") {
+        allowlistDomains = await invoke<string[]>("add_allowlist_domain", { domain: raw });
+      } else {
+        customBlockDomains = await invoke<string[]>("add_custom_block_domain", { domain: raw });
+      }
+      domainRuleInput = "";
       await fetchStatus();
     } catch (e) {
-      allowlistError = typeof e === "string" ? e : "Could not add domain.";
+      domainRuleError = typeof e === "string" ? e : "Could not add domain.";
     }
   }
 
@@ -366,12 +379,51 @@
     }
   }
 
+  async function handleRemoveCustomBlock(domain: string) {
+    try {
+      customBlockDomains = await invoke<string[]>("remove_custom_block_domain", { domain });
+      await fetchStatus();
+    } catch (e) {
+      console.error("Failed removing custom block domain:", e);
+    }
+  }
+
+  async function handleRefreshFilters() {
+    if (isRefreshingFilters) return;
+    isRefreshingFilters = true;
+    filterRefreshNotice = "";
+    try {
+      const count = await invoke<number>("refresh_blocklists_now");
+      filterRefreshNotice = `Synced ${count.toLocaleString()} RAM rules`;
+      await fetchStatus();
+      setTimeout(() => {
+        filterRefreshNotice = "";
+      }, 3000);
+    } catch (e) {
+      filterRefreshNotice = typeof e === "string" ? e : "Filter sync failed";
+    } finally {
+      isRefreshingFilters = false;
+    }
+  }
+
+  async function copyFlagText(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedFlag = text;
+      setTimeout(() => {
+        if (copiedFlag === text) copiedFlag = null;
+      }, 1800);
+    } catch (e) {
+      console.error("Clipboard copy error:", e);
+    }
+  }
+
   onMount(() => {
     fetchStatus();
     runSandboxRedact();
     runUrlCleaner();
     loadTelemetry();
-    loadAllowlist();
+    loadCustomRules();
 
     let unlisten: (() => void) | undefined;
     listen("privacy-state-changed", () => {
@@ -975,40 +1027,90 @@
             </div>
           </div>
 
-          <!-- Group 4: Site Exceptions (RAM-Only Allowlist) -->
+          <!-- Group 4: Custom Domain Rules (RAM-Only Allowlist & Blocklist) -->
           <div class="space-y-2">
-            <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400 px-1">Site Exceptions (RAM Allowlist)</h2>
+            <div class="flex items-center justify-between px-1">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Custom Domain Rules (RAM Only)</h2>
+              <div class="flex items-center gap-2.5">
+                {#if filterRefreshNotice}
+                  <span class="text-[11px] font-mono text-emerald-400">{filterRefreshNotice}</span>
+                {/if}
+                <button
+                  onclick={handleRefreshFilters}
+                  disabled={isRefreshingFilters}
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] disabled:opacity-50 border border-white/[0.07] text-[11px] text-zinc-300 transition-colors"
+                >
+                  <RefreshCw class="w-3 h-3 {isRefreshingFilters ? 'animate-spin' : ''}" />
+                  {isRefreshingFilters ? "Syncing..." : "Sync Community Lists"}
+                </button>
+              </div>
+            </div>
             <div class="bg-[#0b0f14] border border-white/[0.07] rounded-xl p-5 space-y-3.5">
-              <p class="text-xs text-zinc-400 leading-relaxed">
-                If a site breaks under strict ad/tracker rules, add its domain here to bypass filtering for this session (never saved to disk).
-              </p>
+              <div class="flex items-center justify-between gap-4">
+                <p class="text-xs text-zinc-400 leading-relaxed">
+                  {#if ruleMode === "allow"}
+                    Bypass ad/tracker rules for a trusted domain during this session (never saved to disk).
+                  {:else}
+                    Block any extra domain &amp; its subdomains immediately across proxy and local DNS (RAM only).
+                  {/if}
+                </p>
+                <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07] text-[11px] shrink-0">
+                  <button
+                    onclick={() => { ruleMode = "allow"; domainRuleError = ""; }}
+                    class="px-2.5 py-1 rounded-md font-medium transition-colors {ruleMode === 'allow' ? 'bg-emerald-500/15 text-emerald-300' : 'text-zinc-400 hover:text-zinc-200'}"
+                  >
+                    Allowlist ({allowlistDomains.length})
+                  </button>
+                  <button
+                    onclick={() => { ruleMode = "block"; domainRuleError = ""; }}
+                    class="px-2.5 py-1 rounded-md font-medium transition-colors {ruleMode === 'block' ? 'bg-amber-500/15 text-amber-300' : 'text-zinc-400 hover:text-zinc-200'}"
+                  >
+                    Blocklist ({customBlockDomains.length})
+                  </button>
+                </div>
+              </div>
               <div class="flex gap-2.5">
                 <input
                   type="text"
-                  bind:value={allowlistInput}
-                  onkeydown={(e) => e.key === "Enter" && handleAddAllowlist()}
-                  placeholder="e.g. bank.example.com"
-                  aria-label="Domain to allowlist"
+                  bind:value={domainRuleInput}
+                  onkeydown={(e) => e.key === "Enter" && handleAddDomainRule()}
+                  placeholder={ruleMode === "allow" ? "e.g. bank.example.com" : "e.g. telemetry.example.com"}
+                  aria-label={ruleMode === "allow" ? "Domain to allowlist" : "Domain to block"}
                   class="flex-1 bg-[#050709] border border-white/[0.08] rounded-lg px-3.5 py-2 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 select-text"
                 />
                 <button
-                  onclick={handleAddAllowlist}
-                  class="px-4 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-medium text-emerald-300 transition-colors shrink-0"
+                  onclick={handleAddDomainRule}
+                  class="px-4 py-2 rounded-lg text-xs font-medium transition-colors shrink-0 border {ruleMode === 'allow' ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300' : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/30 text-amber-300'}"
                 >
-                  Allow Domain
+                  {ruleMode === "allow" ? "Allow Domain" : "Block Domain"}
                 </button>
               </div>
-              {#if allowlistError}
-                <p class="text-[11px] text-rose-400">{allowlistError}</p>
+              {#if domainRuleError}
+                <p class="text-[11px] text-rose-400">{domainRuleError}</p>
               {/if}
-              {#if allowlistDomains.length > 0}
+              {#if ruleMode === "allow" && allowlistDomains.length > 0}
                 <div class="flex flex-wrap gap-2 pt-1">
                   {#each allowlistDomains as dom (dom)}
-                    <span class="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#050709] border border-white/[0.08] text-xs font-mono text-zinc-300">
+                    <span class="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#050709] border border-emerald-500/25 text-xs font-mono text-zinc-300">
                       {dom}
                       <button
                         onclick={() => handleRemoveAllowlist(dom)}
                         aria-label={`Remove ${dom} from allowlist`}
+                        class="text-zinc-500 hover:text-rose-400 transition-colors"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  {/each}
+                </div>
+              {:else if ruleMode === "block" && customBlockDomains.length > 0}
+                <div class="flex flex-wrap gap-2 pt-1">
+                  {#each customBlockDomains as dom (dom)}
+                    <span class="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#050709] border border-amber-500/25 text-xs font-mono text-zinc-300">
+                      {dom}
+                      <button
+                        onclick={() => handleRemoveCustomBlock(dom)}
+                        aria-label={`Remove ${dom} from blocklist`}
                         class="text-zinc-500 hover:text-rose-400 transition-colors"
                       >
                         ×
@@ -1124,6 +1226,80 @@
               Click <strong class="text-zinc-200">Run Check</strong> to run live leak and configuration diagnostics.
             </div>
           {/if}
+
+          <!-- Browser Hardening Guide (HTTP/3 QUIC & Direct WebRTC UDP) -->
+          <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden">
+            <button
+              onclick={() => (showBrowserHardening = !showBrowserHardening)}
+              class="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-white/[0.02] transition-colors"
+            >
+              <div>
+                <div class="text-sm font-medium text-zinc-200">
+                  Browser Hardening: Stop HTTP/3 (QUIC) &amp; Direct WebRTC UDP Bypasses
+                </div>
+                <div class="text-xs text-zinc-500">
+                  Modern browsers can bypass local TCP proxies over UDP/443 (QUIC) or direct WebRTC ICE sockets. Apply these one-time flags for maximum leak protection.
+                </div>
+              </div>
+              <span class="text-xs text-zinc-400 inline-flex items-center gap-1 shrink-0 ml-4">
+                {showBrowserHardening ? "Hide" : "Guide"}
+                {#if showBrowserHardening}
+                  <ChevronUp class="w-3.5 h-3.5" />
+                {:else}
+                  <ChevronDown class="w-3.5 h-3.5" />
+                {/if}
+              </span>
+            </button>
+
+            {#if showBrowserHardening}
+              <div class="border-t border-white/[0.06] divide-y divide-white/[0.05] text-xs">
+                {#each [
+                  {
+                    browser: "Chrome / Edge",
+                    action: "Disable Experimental QUIC protocol (forces HTTPS through :1080)",
+                    flag: "chrome://flags/#enable-quic"
+                  },
+                  {
+                    browser: "Brave",
+                    action: "Disable QUIC + set WebRTC IP Handling to 'Disable non-proxied UDP'",
+                    flag: "brave://flags/#enable-quic"
+                  },
+                  {
+                    browser: "Firefox (HTTP/3)",
+                    action: "Open about:config and set network.http.http3.enable = false",
+                    flag: "network.http.http3.enable"
+                  },
+                  {
+                    browser: "Firefox (WebRTC)",
+                    action: "Open about:config and set media.peerconnection.ice.proxy_only_if_behind_proxy = true",
+                    flag: "media.peerconnection.ice.proxy_only_if_behind_proxy"
+                  }
+                ] as tip (tip.flag)}
+                  <div class="px-5 py-3 flex items-center justify-between gap-4">
+                    <div class="space-y-0.5 min-w-0">
+                      <div class="flex items-center gap-2">
+                        <span class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-300">{tip.browser}</span>
+                        <code class="text-[11px] font-mono text-emerald-300 truncate">{tip.flag}</code>
+                      </div>
+                      <p class="text-[11px] text-zinc-400">{tip.action}</p>
+                    </div>
+                    <button
+                      onclick={() => copyFlagText(tip.flag)}
+                      class="px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] text-zinc-300 inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                    >
+                      {#if copiedFlag === tip.flag}
+                        <Check class="w-3 h-3 text-emerald-400" />
+                        <span class="text-emerald-300">Copied</span>
+                      {:else}
+                        <Copy class="w-3 h-3" />
+                        <span>Copy</span>
+                      {/if}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </section>
 
           <!-- Blocked OS Telemetry Expandable List -->
           <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden">

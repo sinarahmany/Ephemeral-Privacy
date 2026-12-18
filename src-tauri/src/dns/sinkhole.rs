@@ -238,6 +238,10 @@ static DYNAMIC_RULE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static CUSTOM_ALLOWLIST: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
+static CUSTOM_BLOCKLIST: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+static CUSTOM_BLOCK_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 fn dynamic_blocklist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
     DYNAMIC_BLOCKLIST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
@@ -245,6 +249,10 @@ fn dynamic_blocklist() -> &'static std::sync::RwLock<std::collections::HashSet<S
 
 fn custom_allowlist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
     CUSTOM_ALLOWLIST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+fn custom_blocklist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
+    CUSTOM_BLOCKLIST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
 }
 
 fn normalize_domain_input(raw: &str) -> Option<String> {
@@ -315,6 +323,60 @@ pub fn is_allowlisted(clean: &str) -> bool {
     false
 }
 
+pub fn add_custom_block_domain(raw: &str) -> Result<String, String> {
+    let clean = normalize_domain_input(raw)
+        .ok_or_else(|| "Enter a valid domain like ads.example.com".to_string())?;
+    if let Ok(mut guard) = custom_blocklist().write() {
+        guard.insert(clean.clone());
+        CUSTOM_BLOCK_COUNT.store(guard.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(clean)
+}
+
+pub fn remove_custom_block_domain(raw: &str) -> bool {
+    let Some(clean) = normalize_domain_input(raw) else {
+        return false;
+    };
+    custom_blocklist()
+        .write()
+        .map(|mut guard| {
+            let removed = guard.remove(&clean);
+            CUSTOM_BLOCK_COUNT.store(guard.len(), std::sync::atomic::Ordering::Relaxed);
+            removed
+        })
+        .unwrap_or(false)
+}
+
+pub fn list_custom_block_domains() -> Vec<String> {
+    let mut items: Vec<String> = custom_blocklist()
+        .read()
+        .map(|guard| guard.iter().cloned().collect())
+        .unwrap_or_default();
+    items.sort();
+    items
+}
+
+fn match_custom_blocklist(clean: &str) -> Option<String> {
+    let guard = custom_blocklist().read().ok()?;
+    if guard.is_empty() {
+        return None;
+    }
+    let mut suffix = clean;
+    loop {
+        if !suffix.contains('.') {
+            break;
+        }
+        if guard.contains(suffix) {
+            return Some(format!("custom:{}", suffix));
+        }
+        match suffix.find('.') {
+            Some(dot_idx) => suffix = &suffix[dot_idx + 1..],
+            None => break,
+        }
+    }
+    None
+}
+
 static UNIQUE_STATIC_RULE_COUNT: LazyLock<usize> = LazyLock::new(|| {
     let mut uniq = std::collections::HashSet::with_capacity(
         TRACKER_PATTERNS.len() + EXTRA_TRACKER_PATTERNS.len(),
@@ -326,7 +388,9 @@ static UNIQUE_STATIC_RULE_COUNT: LazyLock<usize> = LazyLock::new(|| {
 });
 
 pub fn total_blocklist_rules() -> usize {
-    *UNIQUE_STATIC_RULE_COUNT + DYNAMIC_RULE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    *UNIQUE_STATIC_RULE_COUNT
+        + DYNAMIC_RULE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        + CUSTOM_BLOCK_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn match_static_ac<'a>(
@@ -376,6 +440,9 @@ pub fn is_tracker(domain: &str) -> Option<&'static str> {
         return None;
     }
 
+    if match_custom_blocklist(&clean).is_some() {
+        return Some("custom-blocklist");
+    }
     if let Some(pat) = match_static_ac(&AC, TRACKER_PATTERNS, &clean) {
         return Some(pat);
     }
@@ -398,6 +465,9 @@ pub fn match_tracker(domain: &str) -> Option<String> {
         return None;
     }
 
+    if let Some(custom) = match_custom_blocklist(&clean) {
+        return Some(custom);
+    }
     if let Some(pat) = match_static_ac(&AC, TRACKER_PATTERNS, &clean) {
         return Some(pat.to_string());
     }
@@ -445,6 +515,90 @@ fn parse_blocklist_into(raw: &str, out: &mut std::collections::HashSet<String>) 
     }
 }
 
+/// Performs a single on-demand sync of community ad/tracker blocklists strictly into volatile RAM.
+pub async fn sync_community_blocklists_once(
+    state: std::sync::Arc<crate::state::AppState>,
+) -> Result<u64, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("EphemeralPrivacySuite/1.0")
+        .build()
+        .map_err(|e| format!("Failed creating blocklist HTTP client: {}", e))?;
+
+    let mut texts: Vec<String> = Vec::new();
+
+    // 1. Compact curated root adserver list (fast ~40 KB download)
+    let yoyo_url = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext";
+    if let Ok(resp) = client.get(yoyo_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                texts.push(body);
+            }
+        }
+    }
+
+    // 2. Comprehensive community blocklist (HaGeZi Multi PRO -> OISD Small -> HaGeZi Light)
+    let broad_urls = [
+        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
+        "https://small.oisd.nl/domainswild",
+        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
+    ];
+    for url in broad_urls {
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if !body.is_empty() {
+                        texts.push(body);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if texts.is_empty() {
+        return Err("Could not reach community blocklist sources".to_string());
+    }
+
+    let parsed_set = tokio::task::spawn_blocking(move || {
+        let mut set = std::collections::HashSet::with_capacity(240_000);
+        for text in texts {
+            parse_blocklist_into(&text, &mut set);
+        }
+        set
+    })
+    .await
+    .map_err(|e| format!("Blocklist parse worker failed: {}", e))?;
+
+    let dynamic_count = parsed_set.len();
+    if let Ok(mut guard) = dynamic_blocklist().write() {
+        *guard = parsed_set;
+    }
+    DYNAMIC_RULE_COUNT.store(dynamic_count, std::sync::atomic::Ordering::Relaxed);
+    let total = total_blocklist_rules() as u64;
+    state
+        .blocklist_rules
+        .store(total, std::sync::atomic::Ordering::Relaxed);
+
+    state
+        .log_event(
+            "SYSTEM_BLOCKLIST",
+            "Community Ad & Tracker Filters Synced (RAM Only)",
+            &format!(
+                "Loaded {} community + {} built-in domain rules ({} total) in volatile memory — zero disk storage.",
+                dynamic_count,
+                *UNIQUE_STATIC_RULE_COUNT,
+                total
+            ),
+            "ram://blocklist",
+        )
+        .await;
+
+    Ok(total)
+}
+
 /// Fetches community ad/tracker blocklists strictly into volatile RAM (never written to disk).
 pub fn spawn_blocklist_sync(state: std::sync::Arc<crate::state::AppState>) {
     state.blocklist_rules.store(
@@ -453,91 +607,8 @@ pub fn spawn_blocklist_sync(state: std::sync::Arc<crate::state::AppState>) {
     );
 
     tauri::async_runtime::spawn(async move {
-        let client = match reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(std::time::Duration::from_secs(6))
-            .timeout(std::time::Duration::from_secs(20))
-            .user_agent("EphemeralPrivacySuite/1.0")
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-
-        let refresh_once = || async {
-            let mut texts: Vec<String> = Vec::new();
-
-            // 1. Compact curated root adserver list (fast ~40 KB download)
-            let yoyo_url = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext";
-            if let Ok(resp) = client.get(yoyo_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.text().await {
-                        texts.push(body);
-                    }
-                }
-            }
-
-            // 2. Comprehensive community blocklist (HaGeZi Multi PRO -> OISD Small -> HaGeZi Light)
-            let broad_urls = [
-                "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
-                "https://small.oisd.nl/domainswild",
-                "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
-            ];
-            for url in broad_urls {
-                if let Ok(resp) = client.get(url).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            if !body.is_empty() {
-                                texts.push(body);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if texts.is_empty() {
-                return None;
-            }
-
-            let parsed_set = tokio::task::spawn_blocking(move || {
-                let mut set = std::collections::HashSet::with_capacity(240_000);
-                for text in texts {
-                    parse_blocklist_into(&text, &mut set);
-                }
-                set
-            })
-            .await
-            .ok()?;
-
-            let dynamic_count = parsed_set.len();
-            if let Ok(mut guard) = dynamic_blocklist().write() {
-                *guard = parsed_set;
-            }
-            DYNAMIC_RULE_COUNT.store(dynamic_count, std::sync::atomic::Ordering::Relaxed);
-            let total = total_blocklist_rules() as u64;
-            state
-                .blocklist_rules
-                .store(total, std::sync::atomic::Ordering::Relaxed);
-            Some((dynamic_count, total))
-        };
-
         loop {
-            if let Some((dyn_count, total)) = refresh_once().await {
-                state
-                    .log_event(
-                        "SYSTEM_BLOCKLIST",
-                        "Community Ad & Tracker Filters Synced (RAM Only)",
-                        &format!(
-                            "Loaded {} community + {} built-in domain rules ({} total) in volatile memory — zero disk storage.",
-                            dyn_count,
-                            TRACKER_PATTERNS.len() + EXTRA_TRACKER_PATTERNS.len(),
-                            total
-                        ),
-                        "ram://blocklist",
-                    )
-                    .await;
-            }
+            let _ = sync_community_blocklists_once(state.clone()).await;
             // Refresh every 6 hours while running
             tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
         }
@@ -558,6 +629,24 @@ mod extended_sinkhole_tests {
         assert!(list_allowlist_domains().contains(&"bat.bing.com".to_string()));
         assert!(remove_allowlist_domain("bat.bing.com"));
         assert!(is_tracker("bat.bing.com").is_some());
+    }
+
+    #[test]
+    fn test_custom_blocklist_blocks_subdomains_and_respects_allowlist() {
+        assert!(is_tracker("noisy.custom-test.invalid").is_none());
+        let blocked = add_custom_block_domain("custom-test.invalid").unwrap();
+        assert_eq!(blocked, "custom-test.invalid");
+        assert_eq!(is_tracker("sub.custom-test.invalid"), Some("custom-blocklist"));
+        assert_eq!(
+            match_tracker("sub.custom-test.invalid").as_deref(),
+            Some("custom:custom-test.invalid")
+        );
+        // Allowlist takes precedence over custom blocklist
+        add_allowlist_domain("sub.custom-test.invalid").unwrap();
+        assert!(is_tracker("sub.custom-test.invalid").is_none());
+        assert!(remove_allowlist_domain("sub.custom-test.invalid"));
+        assert!(remove_custom_block_domain("custom-test.invalid"));
+        assert!(is_tracker("sub.custom-test.invalid").is_none());
     }
 
     #[test]

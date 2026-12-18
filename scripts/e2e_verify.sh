@@ -138,6 +138,60 @@ print(f"[SOCKS5 Banner] banner={banner!r} bye={bye!r}")
 if banner != "220 READY" or bye != "221 BYE":
     failures.append(f"Banner-first SOCKS5 failed: {banner} {bye}")
 
+# C.2 Plain HTTP Header Scrubbing & Keep-Alive Smuggling Protection
+captured_http = {}
+srv_h = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv_h.bind(("127.0.0.1", 0))
+srv_h.listen(1)
+ph = srv_h.getsockname()[1]
+def accept_http():
+    c, _ = srv_h.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = c.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    captured_http["raw"] = data.decode(errors="replace")
+    c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK")
+    c.close()
+threading.Thread(target=accept_http, daemon=True).start()
+s = socket.create_connection(("127.0.0.1", 1080), timeout=3)
+s.settimeout(3.0)
+s.sendall((
+    f"GET http://127.0.0.1:{ph}/test?a=1 HTTP/1.1\r\n"
+    f"Host: 127.0.0.1:{ph}\r\n"
+    f"Proxy-Connection: keep-alive\r\n"
+    f"X-Forwarded-For: 1.2.3.4\r\n"
+    f"Via: 1.1 proxy\r\n"
+    f"Connection: keep-alive\r\n\r\n"
+).encode())
+while s.recv(4096):
+    pass
+smuggle_eof = False
+try:
+    s.sendall(b"GET http://doubleclick.net/ HTTP/1.1\r\nHost: doubleclick.net\r\n\r\n")
+    if s.recv(1024) == b"":
+        smuggle_eof = True
+except OSError:
+    smuggle_eof = True
+s.close()
+srv_h.close()
+raw_h = captured_http.get("raw", "")
+first_h = raw_h.splitlines()[0] if raw_h else ""
+low_h = raw_h.lower()
+http_ok = (
+    first_h == "GET /test?a=1 HTTP/1.1"
+    and "proxy-connection" not in low_h
+    and "x-forwarded-for" not in low_h
+    and "via:" not in low_h
+    and "connection: close" in low_h
+    and smuggle_eof
+)
+print(f"[HTTP Scrub & Smuggle] first_line={first_h!r} ok={http_ok}")
+if not http_ok:
+    failures.append(f"HTTP scrub/smuggle check failed: {raw_h!r} smuggle_eof={smuggle_eof}")
+
 # D. Tracker & WebRTC Matrix (15 blocks + 2 allows)
 matrix = [
     ("doubleclick.net", 443, True),
@@ -182,10 +236,19 @@ if failures:
     sys.exit(1)
 PY
 
-echo "=== 4. RESOURCE FOOTPRINT ==="
+echo "=== 4. UDP :5300 LOCAL DNS & SINKHOLE ==="
+EX_IP=$(dig +short @127.0.0.1 -p 5300 example.com | head -n 1)
+DC_IP=$(dig +short @127.0.0.1 -p 5300 doubleclick.net | head -n 1)
+echo "[UDP :5300] example.com=$EX_IP doubleclick.net=$DC_IP"
+if [[ -z "$EX_IP" || "$DC_IP" != "0.0.0.0" ]]; then
+  echo "UDP :5300 DNS check failed!" >&2
+  exit 1
+fi
+
+echo "=== 5. RESOURCE FOOTPRINT ==="
 ps -o pid,rss,%cpu,%mem,comm -p "$APP_PID"
 
-echo "=== 5. GRACEFUL SIGTERM & PROXY CLEANUP ==="
+echo "=== 6. GRACEFUL SIGTERM & PROXY CLEANUP ==="
 START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
 kill -TERM "$APP_PID"
 wait "$APP_PID" || true
