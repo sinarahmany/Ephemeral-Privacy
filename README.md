@@ -8,6 +8,22 @@ So I built **Ephemeral Privacy Suite** — a lightweight macOS privacy shield (R
 
 ---
 
+## Download & Install
+
+Grab the latest pre-built installer directly from [**GitHub Releases**](https://github.com/sinarahmany/Ephemeral-Privacy/releases/latest):
+
+- **macOS (Apple Silicon M1/M2/M3/M4):** Download `*_aarch64.dmg` and drag **Ephemeral Privacy** to **Applications**.
+- **macOS (Intel):** Download `*_x64.dmg` and drag **Ephemeral Privacy** to **Applications**.
+- **Windows:** Download `*_x64-setup.exe` or `*_x64_en-US.msi`.
+- **Linux:** Download the `*.deb` package or portable `*.AppImage`.
+
+> **First launch on macOS:** Because the app isn't Apple Developer notarized yet, macOS Gatekeeper may show an "unidentified developer" warning on first open. Right-click **Ephemeral Privacy.app** → **Open**, or run:
+> ```bash
+> xattr -cr "/Applications/Ephemeral Privacy.app"
+> ```
+
+---
+
 ## How Traffic Flows (Without the Buzzword Soup)
 
 ```mermaid
@@ -98,6 +114,12 @@ npm run check
 # Run in desktop dev mode
 npm run tauri dev
 
-# Build the macOS release app bundle
+# Build the macOS release app bundle locally
 npm run tauri build -- --bundles app
+
+# Run automated end-to-end verification against the installed app
+./scripts/e2e_verify.sh
+
+# Bump version, tag, and trigger a new cross-platform GitHub Release
+./scripts/release.sh 0.2.0
 ```

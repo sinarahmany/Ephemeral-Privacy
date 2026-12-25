@@ -1,0 +1,91 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            args: '--target aarch64-apple-darwin --bundles dmg'
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            args: '--target x86_64-apple-darwin --bundles dmg'
+          - platform: windows-latest
+            target: ''
+            args: ''
+          - platform: ubuntu-22.04
+            target: ''
+            args: ''
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build and upload Tauri installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'Ephemeral Privacy v__VERSION__'
+          releaseBody: |
+            ## Download & Install
+
+            - **macOS (Apple Silicon M1/M2/M3/M4):** Download the `*_aarch64.dmg` installer, drag **Ephemeral Privacy** to Applications.
+            - **macOS (Intel):** Download the `*_x64.dmg` installer, drag **Ephemeral Privacy** to Applications.
+            - **Windows:** Download the `*_x64-setup.exe` or `*_x64_en-US.msi` installer.
+            - **Linux:** Download the `*.deb` package or portable `*.AppImage`.
+
+            > **macOS Gatekeeper note:** Until Apple Developer notarization is enabled, macOS may warn that the app is from an unidentified developer. Right-click **Ephemeral Privacy.app** → **Open**, or run:
+            > ```bash
+            > xattr -cr "/Applications/Ephemeral Privacy.app"
+            > ```
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
