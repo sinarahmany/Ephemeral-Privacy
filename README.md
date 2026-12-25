@@ -17,7 +17,7 @@ Grab the latest pre-built installer directly from [**GitHub Releases**](https://
 - **Windows:** Download `*_x64-setup.exe` or `*_x64_en-US.msi`.
 - **Linux:** Download the `*.deb` package or portable `*.AppImage`.
 
-> **First launch on macOS:** Because the app isn't Apple Developer notarized yet, macOS Gatekeeper may show an "unidentified developer" warning on first open. Right-click **Ephemeral Privacy.app** → **Open**, or run:
+> **First launch on macOS:** Because the app isn't Apple Developer notarized yet, macOS on Apple Silicon will say *"Ephemeral Privacy is damaged and can't be opened"* after downloading from a browser. It isn't actually damaged — just clear the browser quarantine flag once in Terminal:
 > ```bash
 > xattr -cr "/Applications/Ephemeral Privacy.app"
 > ```

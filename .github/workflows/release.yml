@@ -71,6 +71,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: '-'
         with:
           tagName: v__VERSION__
           releaseName: 'Ephemeral Privacy v__VERSION__'
@@ -82,7 +83,7 @@ jobs:
             - **Windows:** Download the `*_x64-setup.exe` or `*_x64_en-US.msi` installer.
             - **Linux:** Download the `*.deb` package or portable `*.AppImage`.
 
-            > **macOS Gatekeeper note:** Until Apple Developer notarization is enabled, macOS may warn that the app is from an unidentified developer. Right-click **Ephemeral Privacy.app** → **Open**, or run:
+            > **macOS Gatekeeper note:** Because this build is not Apple Developer notarized yet, macOS on Apple Silicon will display *"Ephemeral Privacy is damaged and can't be opened"* when downloaded from a browser. The app is not damaged — remove the browser quarantine flag once in Terminal:
             > ```bash
             > xattr -cr "/Applications/Ephemeral Privacy.app"
             > ```
