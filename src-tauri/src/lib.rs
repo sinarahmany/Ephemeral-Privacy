@@ -1,10 +1,13 @@
+pub mod autostart;
 pub mod decorrelator;
 pub mod dns;
 pub mod panic;
 pub mod privacy;
 pub mod proxy;
+pub mod settings;
 pub mod state;
 pub mod tray;
+pub mod updater;
 
 use crate::decorrelator::DecorrelatorEngine;
 use crate::dns::doh_pool::DohPool;
@@ -43,9 +46,16 @@ pub struct AppConfigStatus {
     pub ja3_shuffle: bool,
     pub hardware_sentinel_enabled: bool,
     pub minimize_to_tray: bool,
+    pub autostart_enabled: bool,
+    pub remember_settings: bool,
+    pub dns_upstream_mode: String,
+    pub custom_doh_url: String,
+    pub upstream_proxy_enabled: bool,
+    pub upstream_proxy_addr: String,
     pub chaff_intensity: String,
     pub upstream_resolver: String,
     pub os_proxy_active: bool,
+    pub app_version: String,
 }
 
 #[tauri::command]
@@ -56,9 +66,14 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
         ChaffIntensity::HeavyFog => "HeavyFog",
     };
     let resolver_str = state.upstream_resolver.read().await.clone();
-    let os_proxy_active = tokio::task::spawn_blocking(|| is_system_proxy_active(1080))
-        .await
-        .unwrap_or(false);
+    let dns_upstream_mode = state.dns_upstream_mode.read().await.clone();
+    let custom_doh_url = state.custom_doh_url.read().await.clone();
+    let upstream_proxy_addr = state.upstream_proxy_addr.read().await.clone();
+    let (os_proxy_active, autostart_enabled) = tokio::task::spawn_blocking(|| {
+        (is_system_proxy_active(1080), autostart::is_autostart_enabled())
+    })
+    .await
+    .unwrap_or((false, false));
 
     Ok(AppConfigStatus {
         proxy_enabled: state.proxy_enabled.load(Ordering::Relaxed),
@@ -72,9 +87,16 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
         ja3_shuffle: state.ja3_shuffle.load(Ordering::Relaxed),
         hardware_sentinel_enabled: state.hardware_sentinel_enabled.load(Ordering::Relaxed),
         minimize_to_tray: state.minimize_to_tray.load(Ordering::Relaxed),
+        autostart_enabled,
+        remember_settings: state.remember_settings.load(Ordering::Relaxed),
+        dns_upstream_mode,
+        custom_doh_url,
+        upstream_proxy_enabled: state.upstream_proxy_enabled.load(Ordering::Relaxed),
+        upstream_proxy_addr,
         chaff_intensity: intensity_str.to_string(),
         upstream_resolver: resolver_str,
         os_proxy_active,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
 
@@ -91,6 +113,7 @@ async fn get_recent_events(state: State<'_, Arc<AppState>>) -> Result<Vec<Privac
 
 #[tauri::command]
 async fn toggle_feature(
+    app: tauri::AppHandle,
     feature: String,
     enabled: bool,
     state: State<'_, Arc<AppState>>,
@@ -117,6 +140,20 @@ async fn toggle_feature(
             .hardware_sentinel_enabled
             .store(enabled, Ordering::Relaxed),
         "minimize_to_tray" => state.minimize_to_tray.store(enabled, Ordering::Relaxed),
+        "autostart" => {
+            tokio::task::spawn_blocking(move || autostart::set_autostart(enabled))
+                .await
+                .map_err(|e| format!("Autostart worker failed: {}", e))??;
+        }
+        "remember_settings" => {
+            state.remember_settings.store(enabled, Ordering::Relaxed);
+            if !enabled {
+                settings::delete_persisted_settings(&app)?;
+            }
+        }
+        "upstream_proxy" => state
+            .upstream_proxy_enabled
+            .store(enabled, Ordering::Relaxed),
         _ => return Err(format!("Unknown feature: {}", feature)),
     }
 
@@ -125,6 +162,8 @@ async fn toggle_feature(
             ctrl.sync_with_state(&state);
         }
     }
+
+    let _ = settings::persist_if_enabled(&app, &state).await;
 
     state
         .log_event(
@@ -140,6 +179,7 @@ async fn toggle_feature(
 
 #[tauri::command]
 async fn set_chaff_intensity(
+    app: tauri::AppHandle,
     intensity: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
@@ -155,6 +195,8 @@ async fn set_chaff_intensity(
         *guard = val;
     }
 
+    let _ = settings::persist_if_enabled(&app, &state).await;
+
     state
         .log_event(
             "CHAFF_CONFIG",
@@ -165,6 +207,80 @@ async fn set_chaff_intensity(
         .await;
 
     Ok(())
+}
+
+#[tauri::command]
+async fn set_dns_upstream(
+    app: tauri::AppHandle,
+    mode: String,
+    custom_url: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<String, String> {
+    let clean_mode = mode.trim().to_ascii_lowercase();
+    let label = doh_pool.set_upstream_override(&clean_mode, &custom_url).await?;
+    *state.dns_upstream_mode.write().await = clean_mode.clone();
+    *state.custom_doh_url.write().await = custom_url.trim().to_string();
+    *state.upstream_resolver.write().await = label.clone();
+
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    state
+        .log_event(
+            "CONFIG_CHANGE",
+            "Updated Upstream DNS Resolver",
+            &format!("DNS upstream switched to {}", label),
+            "localhost",
+        )
+        .await;
+
+    Ok(label)
+}
+
+#[tauri::command]
+async fn set_upstream_proxy(
+    app: tauri::AppHandle,
+    enabled: bool,
+    addr: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let trimmed = addr.trim().to_string();
+    if enabled {
+        let mut parts = trimmed.rsplitn(2, ':');
+        let port_ok = parts
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some();
+        let host_ok = parts.next().map(|h| !h.is_empty()).unwrap_or(false);
+        if !host_ok || !port_ok {
+            return Err("Enter upstream SOCKS5 address as host:port (e.g. 127.0.0.1:9050)".to_string());
+        }
+    }
+
+    state.upstream_proxy_enabled.store(enabled, Ordering::Relaxed);
+    if !trimmed.is_empty() {
+        *state.upstream_proxy_addr.write().await = trimmed.clone();
+    }
+
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    state
+        .log_event(
+            "CONFIG_CHANGE",
+            if enabled {
+                "Enabled Upstream SOCKS5 Chaining"
+            } else {
+                "Disabled Upstream SOCKS5 Chaining"
+            },
+            &format!("Upstream SOCKS5 endpoint: {} (enabled={})", trimmed, enabled),
+            &trimmed,
+        )
+        .await;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    updater::check_github_updates().await
 }
 
 #[tauri::command]
@@ -230,17 +346,19 @@ fn get_allowlist_domains() -> Vec<String> {
 
 #[tauri::command]
 async fn add_allowlist_domain(
+    app: tauri::AppHandle,
     domain: String,
     state: State<'_, Arc<AppState>>,
     doh_pool: State<'_, DohPool>,
 ) -> Result<Vec<String>, String> {
     let added = crate::dns::sinkhole::add_allowlist_domain(&domain)?;
     doh_pool.clear_cache().await;
+    let _ = settings::persist_if_enabled(&app, &state).await;
     state
         .log_event(
             "CONFIG_CHANGE",
             "Added Site Exception (Allowlist)",
-            &format!("Allowed '{}' & subdomains through ad/tracker filter (RAM only).", added),
+            &format!("Allowed '{}' & subdomains through ad/tracker filter.", added),
             &added,
         )
         .await;
@@ -249,12 +367,14 @@ async fn add_allowlist_domain(
 
 #[tauri::command]
 async fn remove_allowlist_domain(
+    app: tauri::AppHandle,
     domain: String,
     state: State<'_, Arc<AppState>>,
     doh_pool: State<'_, DohPool>,
 ) -> Result<Vec<String>, String> {
     crate::dns::sinkhole::remove_allowlist_domain(&domain);
     doh_pool.clear_cache().await;
+    let _ = settings::persist_if_enabled(&app, &state).await;
     state
         .log_event(
             "CONFIG_CHANGE",
@@ -273,6 +393,7 @@ fn get_custom_blocklist_domains() -> Vec<String> {
 
 #[tauri::command]
 async fn add_custom_block_domain(
+    app: tauri::AppHandle,
     domain: String,
     state: State<'_, Arc<AppState>>,
     doh_pool: State<'_, DohPool>,
@@ -283,11 +404,12 @@ async fn add_custom_block_domain(
         crate::dns::sinkhole::total_blocklist_rules() as u64,
         Ordering::Relaxed,
     );
+    let _ = settings::persist_if_enabled(&app, &state).await;
     state
         .log_event(
             "CONFIG_CHANGE",
             "Added Custom Block Rule",
-            &format!("Blocking '{}' & subdomains in RAM sinkhole.", added),
+            &format!("Blocking '{}' & subdomains in local sinkhole.", added),
             &added,
         )
         .await;
@@ -296,6 +418,7 @@ async fn add_custom_block_domain(
 
 #[tauri::command]
 async fn remove_custom_block_domain(
+    app: tauri::AppHandle,
     domain: String,
     state: State<'_, Arc<AppState>>,
     doh_pool: State<'_, DohPool>,
@@ -306,11 +429,12 @@ async fn remove_custom_block_domain(
         crate::dns::sinkhole::total_blocklist_rules() as u64,
         Ordering::Relaxed,
     );
+    let _ = settings::persist_if_enabled(&app, &state).await;
     state
         .log_event(
             "CONFIG_CHANGE",
             "Removed Custom Block Rule",
-            &format!("Removed '{}' from custom RAM blocklist.", domain),
+            &format!("Removed '{}' from custom blocklist.", domain),
             &domain,
         )
         .await;
@@ -414,6 +538,9 @@ pub fn run() {
             toggle_feature,
             reassert_system_proxy,
             set_chaff_intensity,
+            set_dns_upstream,
+            set_upstream_proxy,
+            check_for_updates,
             trigger_manual_chaff_burst,
             trigger_panic,
             sanitize_url_input,
@@ -431,6 +558,13 @@ pub fn run() {
             refresh_blocklists_now
         ])
         .setup(move |app| {
+            // Load opt-in persisted preferences if user previously enabled `remember_settings`
+            tauri::async_runtime::block_on(settings::load_persisted_settings(
+                app.handle(),
+                &app_state,
+                &doh_pool,
+            ));
+
             // Initialize Menu Bar / System Tray Companion
             match setup_tray(app.handle(), app_state.clone(), decorrelator.clone()) {
                 Ok(ctrl) => {
@@ -442,6 +576,13 @@ pub fn run() {
                     eprintln!("Warning: could not initialize tray icon: {}", e);
                 }
             }
+
+            // Pre-warm ODoH target public keys in the background so first request is fast
+            let odoh_prewarm = doh_pool.odoh.clone();
+            let prewarm_ja3 = app_state.ja3_shuffle.load(Ordering::Relaxed);
+            tauri::async_runtime::spawn(async move {
+                odoh_prewarm.prewarm_routes(prewarm_ja3).await;
+            });
 
             let dns_server = DnsServer::new(
                 app_state.clone(),

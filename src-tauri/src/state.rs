@@ -58,8 +58,13 @@ pub struct AppState {
     pub ja3_shuffle: AtomicBool,
     pub hardware_sentinel_enabled: AtomicBool,
     pub minimize_to_tray: AtomicBool,
+    pub remember_settings: AtomicBool,
     pub chaff_intensity: RwLock<ChaffIntensity>,
     pub upstream_resolver: RwLock<String>,
+    pub dns_upstream_mode: RwLock<String>,
+    pub custom_doh_url: RwLock<String>,
+    pub upstream_proxy_enabled: AtomicBool,
+    pub upstream_proxy_addr: RwLock<String>,
 
     // Live Hardware Sentinel Status
     pub camera_active: AtomicBool,
@@ -99,8 +104,13 @@ impl AppState {
             ja3_shuffle: AtomicBool::new(true),
             hardware_sentinel_enabled: AtomicBool::new(true),
             minimize_to_tray: AtomicBool::new(true),
+            remember_settings: AtomicBool::new(false),
             chaff_intensity: RwLock::new(ChaffIntensity::Smokescreen),
             upstream_resolver: RwLock::new("ODoH Relay + Rotated DoH (Quad9, Mullvad, Cloudflare)".to_string()),
+            dns_upstream_mode: RwLock::new("auto".to_string()),
+            custom_doh_url: RwLock::new(String::new()),
+            upstream_proxy_enabled: AtomicBool::new(false),
+            upstream_proxy_addr: RwLock::new("127.0.0.1:9050".to_string()),
 
             camera_active: AtomicBool::new(false),
             mic_active: AtomicBool::new(false),

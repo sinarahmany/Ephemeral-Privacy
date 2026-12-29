@@ -132,12 +132,150 @@ async fn check_policy_block(host: &str, port: u16, proto: &str, state: &AppState
     false
 }
 
+/// Connects to candidate IPs using staggered Happy Eyeballs racing (250ms stagger) so
+/// a single blackholed IP never stalls browsing for 5 seconds before trying the next IP.
+async fn connect_happy_eyeballs(
+    ips: &[std::net::IpAddr],
+    port: u16,
+) -> Result<(TcpStream, std::net::IpAddr), std::io::Error> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, &ip) in ips.iter().take(4).enumerate() {
+        let delay = Duration::from_millis(idx as u64 * 250);
+        let addr = SocketAddr::new(ip, port);
+        set.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    Ok((stream, ip))
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("TCP connect timed out for {}:{}", ip, port),
+                )),
+            }
+        });
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(res)) => {
+                set.abort_all();
+                return Ok(res);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {}
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::HostUnreachable, "No reachable IPs")
+    }))
+}
+
+/// Connects to a destination through an upstream SOCKS5 proxy (e.g. Tor on `127.0.0.1:9050`
+/// or a local VPN SOCKS5 port) using RFC 1928 domain-name addressing (`ATYP = 0x03`) so DNS
+/// also exits through the upstream tunnel.
+async fn connect_via_upstream_socks5(
+    proxy_addr: &str,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, std::io::Error> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(proxy_addr))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Upstream SOCKS5 connect timed out"))??;
+    let _ = stream.set_nodelay(true);
+
+    // 1. Greeting: VER=5, NMETHODS=1, METHOD=0x00 (No Auth)
+    stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut greet_resp = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut greet_resp))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Upstream SOCKS5 greeting timed out"))??;
+    if greet_resp != [0x05, 0x00] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Upstream SOCKS5 rejected no-auth greeting: {:?}", greet_resp),
+        ));
+    }
+
+    // 2. Request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP=3 (Domain), len, domain, port
+    let host_bytes = host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Hostname exceeds SOCKS5 255-byte limit",
+        ));
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await?;
+
+    // 3. Read reply header [VER, REP, RSV, ATYP] + bound address
+    let mut hdr = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(8), stream.read_exact(&mut hdr))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Upstream SOCKS5 reply timed out"))??;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("Upstream SOCKS5 connect failed with code 0x{:02x}", hdr[1]),
+        ));
+    }
+    let addr_len: usize = match hdr[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut dlen = [0u8; 1];
+            stream.read_exact(&mut dlen).await?;
+            dlen[0] as usize + 2
+        }
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid ATYP in upstream SOCKS5 reply",
+            ));
+        }
+    };
+    let mut discard = vec![0u8; addr_len];
+    stream.read_exact(&mut discard).await?;
+
+    Ok(stream)
+}
+
 async fn connect_with_doh(
     host: &str,
     port: u16,
     doh_pool: &DohPool,
     state: &AppState,
 ) -> Result<TcpStream, std::io::Error> {
+    // 0. Optional Upstream SOCKS5 Chaining (Tor / Local VPN SOCKS5)
+    let is_loopback_or_local = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.to_ascii_lowercase().ends_with(".local");
+    if state.upstream_proxy_enabled.load(Ordering::Relaxed) && !is_loopback_or_local {
+        let upstream_addr = state.upstream_proxy_addr.read().await.clone();
+        if !upstream_addr.trim().is_empty() {
+            let stream = connect_via_upstream_socks5(upstream_addr.trim(), host, port).await?;
+            state
+                .log_event(
+                    "UPSTREAM_CHAINED",
+                    "Chained via Upstream SOCKS5",
+                    &format!("Routed {}:{} through {}", host, port, upstream_addr.trim()),
+                    host,
+                )
+                .await;
+            return Ok(stream);
+        }
+    }
+
     let use_odoh = state.odoh_enabled.load(Ordering::Relaxed);
     let ja3_shuffle = state.ja3_shuffle.load(Ordering::Relaxed);
     let block_trackers = state.dns_enabled.load(Ordering::Relaxed);
@@ -152,49 +290,31 @@ async fn connect_with_doh(
                 .odoh_fallback_active
                 .store(use_odoh && !used_odoh, Ordering::Relaxed);
 
-            let mut last_conn_err: Option<std::io::Error> = None;
-            for ip in ips.into_iter().take(4) {
-                let addr = SocketAddr::new(ip, port);
-                match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
-                    Ok(Ok(s)) => {
-                        let _ = s.set_nodelay(true);
-                        if used_odoh {
-                            state.odoh_queries_relayed.fetch_add(1, Ordering::Relaxed);
-                            state
-                                .log_event(
-                                    "ODOH_RESOLVED",
-                                    "Oblivious DoH (ODoH) Relayed",
-                                    &format!("Resolved {} -> {} via {}", host, ip, route_name),
-                                    host,
-                                )
-                                .await;
-                        } else {
-                            state
-                                .log_event(
-                                    "DOH_RESOLVED",
-                                    "Encrypted DoH Resolution",
-                                    &format!(
-                                        "Blinded ISP: Resolved {} -> {} via {}",
-                                        host, ip, route_name
-                                    ),
-                                    host,
-                                )
-                                .await;
-                        }
-                        return Ok(s);
-                    }
-                    Ok(Err(e)) => last_conn_err = Some(e),
-                    Err(_) => {
-                        last_conn_err = Some(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("TCP connect timed out for {}:{}", ip, port),
-                        ));
-                    }
-                }
+            let (s, ip) = connect_happy_eyeballs(&ips, port).await?;
+            if used_odoh {
+                state.odoh_queries_relayed.fetch_add(1, Ordering::Relaxed);
+                state
+                    .log_event(
+                        "ODOH_RESOLVED",
+                        "Oblivious DoH (ODoH) Relayed",
+                        &format!("Resolved {} -> {} via {}", host, ip, route_name),
+                        host,
+                    )
+                    .await;
+            } else {
+                state
+                    .log_event(
+                        "DOH_RESOLVED",
+                        "Encrypted DoH Resolution",
+                        &format!(
+                            "Blinded ISP: Resolved {} -> {} via {}",
+                            host, ip, route_name
+                        ),
+                        host,
+                    )
+                    .await;
             }
-            return Err(last_conn_err.unwrap_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::HostUnreachable, "No reachable IPs")
-            }));
+            return Ok(s);
         }
         Err(crate::dns::doh_pool::ResolveError::CnameCloakedTracker {
             original_domain,
@@ -619,7 +739,10 @@ async fn handle_socks5(
 
 #[cfg(test)]
 mod proxy_unit_tests {
-    use super::parse_host_port;
+    use super::{connect_happy_eyeballs, connect_via_upstream_socks5, parse_host_port};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn test_parse_host_port_ipv4_ipv6_and_domains() {
@@ -627,5 +750,66 @@ mod proxy_unit_tests {
         assert_eq!(parse_host_port("example.com", 443), ("example.com", 443));
         assert_eq!(parse_host_port("[::1]:59736", 443), ("::1", 59736));
         assert_eq!(parse_host_port("[2606:4700:4700::1111]", 443), ("2606:4700:4700::1111", 443));
+    }
+
+    #[tokio::test]
+    async fn test_happy_eyeballs_fails_over_fast_to_live_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        // First IP is RFC 5737 TEST-NET-1 (unreachable/dropped), second is live loopback
+        let ips = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let start = std::time::Instant::now();
+        let (_stream, connected_ip) = connect_happy_eyeballs(&ips, port).await.unwrap();
+        assert_eq!(connected_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "Happy Eyeballs should not wait 5s for dead IP #1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upstream_socks5_chaining_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap().to_string();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(&hdr[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let dlen = hdr[4] as usize;
+            let mut rest = vec![0u8; dlen + 2];
+            sock.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest[..dlen], b"onion.example.com");
+            assert_eq!(u16::from_be_bytes([rest[dlen], rest[dlen + 1]]), 443);
+
+            // Reply success + echo test payload
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut msg = [0u8; 4];
+            sock.read_exact(&mut msg).await.unwrap();
+            sock.write_all(&msg).await.unwrap();
+        });
+
+        let mut tunnel = connect_via_upstream_socks5(&proxy_addr, "onion.example.com", 443)
+            .await
+            .unwrap();
+        tunnel.write_all(b"PING").await.unwrap();
+        let mut reply = [0u8; 4];
+        tunnel.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"PING");
     }
 }

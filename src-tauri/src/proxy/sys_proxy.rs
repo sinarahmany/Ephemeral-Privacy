@@ -1,5 +1,14 @@
 use sysproxy::Sysproxy;
 
+#[cfg(target_os = "macos")]
+static CONFIGURED_MACOS_SERVICES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn configured_services() -> &'static std::sync::Mutex<Vec<String>> {
+    CONFIGURED_MACOS_SERVICES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 const PROXY_BYPASS_DOMAINS: &[&str] = &[
     "localhost",
     "127.0.0.1",
@@ -115,13 +124,22 @@ pub fn enable_system_proxy(port: u16) -> Result<(), String> {
         }
 
         let mut configured_any = false;
+        let mut applied = Vec::new();
         for svc in active_targets {
             if macos_configure_service_proxy(&svc, port) {
                 configured_any = true;
+                applied.push(svc);
             }
         }
 
         if configured_any {
+            if let Ok(mut guard) = configured_services().lock() {
+                for svc in applied {
+                    if !guard.contains(&svc) {
+                        guard.push(svc);
+                    }
+                }
+            }
             return Ok(());
         }
     }
@@ -214,27 +232,50 @@ pub fn is_system_proxy_active(port: u16) -> bool {
 pub fn disable_system_proxy() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        for service in list_macos_services() {
+        let mut targets: Vec<String> = configured_services()
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+
+        if targets.is_empty() {
+            // Cold reset fallback: only touch active IPv4 or common physical interfaces instead of 15+ virtual bridges
+            let all = list_macos_services();
+            for svc in all {
+                let lower = svc.to_ascii_lowercase();
+                if macos_service_has_active_ipv4(&svc)
+                    || lower.contains("wi-fi")
+                    || lower.contains("wifi")
+                    || lower.contains("ethernet")
+                {
+                    targets.push(svc);
+                }
+            }
+        }
+
+        for service in &targets {
             let _ = std::process::Command::new("networksetup")
-                .args(["-setwebproxystate", &service, "off"])
+                .args(["-setwebproxystate", service, "off"])
                 .output();
             let _ = std::process::Command::new("networksetup")
-                .args(["-setsecurewebproxystate", &service, "off"])
+                .args(["-setsecurewebproxystate", service, "off"])
                 .output();
             let _ = std::process::Command::new("networksetup")
-                .args(["-setsocksfirewallproxystate", &service, "off"])
+                .args(["-setsocksfirewallproxystate", service, "off"])
                 .output();
         }
+        return Ok(());
     }
 
-    let proxy = Sysproxy {
-        enable: false,
-        host: "127.0.0.1".into(),
-        port: 1080,
-        bypass: "".into(),
-    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let proxy = Sysproxy {
+            enable: false,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            bypass: "".into(),
+        };
 
-    let _ = proxy.set_system_proxy();
-
-    Ok(())
+        let _ = proxy.set_system_proxy();
+        Ok(())
+    }
 }

@@ -232,7 +232,7 @@ static EXTRA_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
         .expect("Failed to build extended AhoCorasick tracker engine")
 });
 
-static DYNAMIC_BLOCKLIST: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+static DYNAMIC_BLOCKLIST: std::sync::OnceLock<std::sync::RwLock<Vec<Box<str>>>> =
     std::sync::OnceLock::new();
 static DYNAMIC_RULE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -243,8 +243,8 @@ static CUSTOM_BLOCKLIST: std::sync::OnceLock<std::sync::RwLock<std::collections:
 static CUSTOM_BLOCK_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-fn dynamic_blocklist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
-    DYNAMIC_BLOCKLIST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+fn dynamic_blocklist() -> &'static std::sync::RwLock<Vec<Box<str>>> {
+    DYNAMIC_BLOCKLIST.get_or_init(|| std::sync::RwLock::new(Vec::new()))
 }
 
 fn custom_allowlist() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
@@ -422,7 +422,10 @@ fn match_dynamic_domain(clean: &str) -> Option<String> {
         if !suffix.contains('.') {
             break;
         }
-        if guard.contains(suffix) {
+        if guard
+            .binary_search_by(|entry| entry.as_ref().cmp(suffix))
+            .is_ok()
+        {
             return Some(suffix.to_string());
         }
         match suffix.find('.') {
@@ -562,19 +565,22 @@ pub async fn sync_community_blocklists_once(
         return Err("Could not reach community blocklist sources".to_string());
     }
 
-    let parsed_set = tokio::task::spawn_blocking(move || {
+    let sorted_compact = tokio::task::spawn_blocking(move || {
         let mut set = std::collections::HashSet::with_capacity(240_000);
         for text in texts {
             parse_blocklist_into(&text, &mut set);
         }
-        set
+        let mut compact: Vec<Box<str>> = set.into_iter().map(String::into_boxed_str).collect();
+        compact.sort_unstable();
+        compact.shrink_to_fit();
+        compact
     })
     .await
     .map_err(|e| format!("Blocklist parse worker failed: {}", e))?;
 
-    let dynamic_count = parsed_set.len();
+    let dynamic_count = sorted_compact.len();
     if let Ok(mut guard) = dynamic_blocklist().write() {
-        *guard = parsed_set;
+        *guard = sorted_compact;
     }
     DYNAMIC_RULE_COUNT.store(dynamic_count, std::sync::atomic::Ordering::Relaxed);
     let total = total_blocklist_rules() as u64;
@@ -712,8 +718,10 @@ mod extended_sinkhole_tests {
 
         if let Ok(mut guard) = dynamic_blocklist().write() {
             for item in set {
-                guard.insert(item);
+                guard.push(item.into_boxed_str());
             }
+            guard.sort_unstable();
+            guard.dedup();
         }
         assert!(is_tracker("sub.deep.tracker-wild.example").is_some());
         assert_eq!(
@@ -723,9 +731,12 @@ mod extended_sinkhole_tests {
         assert!(is_tracker("nottracker-wild.example").is_none());
 
         if let Ok(mut guard) = dynamic_blocklist().write() {
-            guard.remove("tracker-wild.example");
-            guard.remove("ad-host.example");
-            guard.remove("metrics-hosts.example");
+            guard.retain(|s| {
+                !matches!(
+                    s.as_ref(),
+                    "tracker-wild.example" | "ad-host.example" | "metrics-hosts.example"
+                )
+            });
         }
     }
 }

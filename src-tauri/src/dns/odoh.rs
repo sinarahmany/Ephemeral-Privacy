@@ -78,6 +78,24 @@ impl OdohClient {
         &ODOH_ROUTES[idx]
     }
 
+    /// Pre-warms ODoH target public keys at startup and circuit-breaks unreachable targets
+    /// so the very first real user lookup avoids cold key-fetch latency.
+    pub async fn prewarm_routes(&self, ja3_shuffle: bool) {
+        let mut seen_targets = std::collections::HashSet::new();
+        for route in ODOH_ROUTES {
+            if !seen_targets.insert(route.target_host) {
+                continue;
+            }
+            if self.get_target_config(route.target_host, ja3_shuffle).await.is_err() {
+                let until = Instant::now() + Duration::from_secs(300);
+                let mut cooldowns = self.route_cooldowns.write().await;
+                for r in ODOH_ROUTES.iter().filter(|r| r.target_host == route.target_host) {
+                    cooldowns.insert(r.name, until);
+                }
+            }
+        }
+    }
+
     async fn get_target_config(
         &self,
         target_host: &str,

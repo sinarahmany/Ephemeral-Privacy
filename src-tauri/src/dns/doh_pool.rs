@@ -78,6 +78,13 @@ struct CachedResolution {
     expires_at: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DnsUpstreamOverride {
+    Auto,
+    Pinned(usize),
+    Custom(String),
+}
+
 #[derive(Clone)]
 pub struct DohPool {
     client: Client,
@@ -85,6 +92,7 @@ pub struct DohPool {
     pub odoh: OdohClient,
     rr_index: Arc<AtomicUsize>,
     ip_cache: Arc<RwLock<HashMap<(String, bool), CachedResolution>>>,
+    upstream_override: Arc<RwLock<DnsUpstreamOverride>>,
 }
 
 /// Validates that a raw DNS wire response parses cleanly and is not a resolver error
@@ -117,7 +125,41 @@ impl DohPool {
             odoh,
             rr_index: Arc::new(AtomicUsize::new(0)),
             ip_cache: Arc::new(RwLock::new(HashMap::new())),
+            upstream_override: Arc::new(RwLock::new(DnsUpstreamOverride::Auto)),
         }
+    }
+
+    /// Updates the DNS upstream selection mode (`auto`, `quad9`, `mullvad`, `cloudflare`, `libredns`, or `custom`).
+    pub async fn set_upstream_override(&self, mode: &str, custom_url: &str) -> Result<String, String> {
+        let next = match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => DnsUpstreamOverride::Auto,
+            "quad9" => DnsUpstreamOverride::Pinned(0),
+            "mullvad" => DnsUpstreamOverride::Pinned(1),
+            "cloudflare" => DnsUpstreamOverride::Pinned(2),
+            "libredns" => DnsUpstreamOverride::Pinned(3),
+            "custom" => {
+                let trimmed = custom_url.trim();
+                let parsed = url::Url::parse(trimmed)
+                    .map_err(|_| "Enter a valid HTTPS DoH URL (e.g. https://dns.nextdns.io/abc123)".to_string())?;
+                if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                    return Err("Custom DoH URL must use https:// with a valid hostname".to_string());
+                }
+                DnsUpstreamOverride::Custom(trimmed.to_string())
+            }
+            other => return Err(format!("Unsupported DNS upstream mode: {}", other)),
+        };
+
+        let label = match &next {
+            DnsUpstreamOverride::Auto => {
+                "ODoH Relay + Rotated DoH (Quad9, Mullvad, Cloudflare)".to_string()
+            }
+            DnsUpstreamOverride::Pinned(idx) => format!("Pinned DoH: {}", RESOLVERS[*idx].name),
+            DnsUpstreamOverride::Custom(u) => format!("Custom DoH: {}", u),
+        };
+
+        *self.upstream_override.write().await = next;
+        self.clear_cache().await;
+        Ok(label)
     }
 
     /// Clears the volatile RAM DNS cache (e.g. on panic reset or filter updates).
@@ -142,11 +184,11 @@ impl DohPool {
         candidates.choose(&mut rng).copied().unwrap_or(&RESOLVERS[0])
     }
 
-    /// Performs an RFC 8484 DNS over HTTPS query with optional JA3 cipher-shuffled profile
-    pub async fn query_doh_profiled(
+    async fn query_doh_url_profiled(
         &self,
         raw_dns_packet: &[u8],
-        resolver: &UpstreamResolver,
+        doh_url: &str,
+        label: &str,
         ja3_shuffle: bool,
     ) -> Result<Vec<u8>, String> {
         let client = if ja3_shuffle {
@@ -156,18 +198,18 @@ impl DohPool {
         };
 
         let resp = client
-            .post(resolver.doh_url)
+            .post(doh_url)
             .header("content-type", "application/dns-message")
             .header("accept", "application/dns-message")
             .body(raw_dns_packet.to_vec())
             .send()
             .await
-            .map_err(|e| format!("DoH connection error to {}: {}", resolver.name, e))?;
+            .map_err(|e| format!("DoH connection error to {}: {}", label, e))?;
 
         if !resp.status().is_success() {
             return Err(format!(
                 "DoH upstream {} returned HTTP status {}",
-                resolver.name,
+                label,
                 resp.status()
             ));
         }
@@ -180,13 +222,24 @@ impl DohPool {
         Ok(bytes.to_vec())
     }
 
+    /// Performs an RFC 8484 DNS over HTTPS query with optional JA3 cipher-shuffled profile
+    pub async fn query_doh_profiled(
+        &self,
+        raw_dns_packet: &[u8],
+        resolver: &UpstreamResolver,
+        ja3_shuffle: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.query_doh_url_profiled(raw_dns_packet, resolver.doh_url, resolver.name, ja3_shuffle)
+            .await
+    }
+
     /// Performs an RFC 8484 DNS over HTTPS query with the specified resolver
     pub async fn query_doh(&self, raw_dns_packet: &[u8], resolver: &UpstreamResolver) -> Result<Vec<u8>, String> {
         self.query_doh_profiled(raw_dns_packet, resolver, true).await
     }
 
-    /// Smart DNS query: attempts RFC 9230 Oblivious DoH Relay first when `use_odoh` is enabled,
-    /// seamlessly falling back across rotated DoH upstreams if relays are unreachable or error out.
+    /// Smart DNS query: respects any user-selected pinned/custom DoH upstream first, otherwise
+    /// attempts RFC 9230 Oblivious DoH Relay when `use_odoh` is enabled and falls back across rotated DoH.
     /// Returns `(response_bytes, used_odoh, route_or_resolver_name)`.
     pub async fn query_dns_smart(
         &self,
@@ -194,13 +247,48 @@ impl DohPool {
         use_odoh: bool,
         ja3_shuffle: bool,
     ) -> Result<(Vec<u8>, bool, &'static str), String> {
-        if use_odoh {
-            match self.odoh.query_odoh(raw_dns_packet, ja3_shuffle).await {
-                Ok((resp, route_name)) => {
-                    return Ok((resp, true, route_name));
+        let override_mode = self.upstream_override.read().await.clone();
+        match override_mode {
+            DnsUpstreamOverride::Custom(ref custom_url) => {
+                match self
+                    .query_doh_url_profiled(raw_dns_packet, custom_url, "Custom DoH", ja3_shuffle)
+                    .await
+                {
+                    Ok(resp) => {
+                        validate_dns_reply(&resp)?;
+                        return Ok((resp, false, "Custom DoH"));
+                    }
+                    Err(e) => {
+                        eprintln!("[DNS] Custom DoH '{}' failed (falling back): {}", custom_url, e);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("[ODOH] Relay notice (falling back to rotated DoH): {}", e);
+            }
+            DnsUpstreamOverride::Pinned(idx) => {
+                let resolver = &RESOLVERS[idx];
+                match self
+                    .query_doh_profiled(raw_dns_packet, resolver, ja3_shuffle)
+                    .await
+                {
+                    Ok(resp) => {
+                        if validate_dns_reply(&resp).is_ok() {
+                            return Ok((resp, false, resolver.name));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[DNS] Pinned {} failed (falling back): {}", resolver.name, e);
+                    }
+                }
+            }
+            DnsUpstreamOverride::Auto => {
+                if use_odoh {
+                    match self.odoh.query_odoh(raw_dns_packet, ja3_shuffle).await {
+                        Ok((resp, route_name)) => {
+                            return Ok((resp, true, route_name));
+                        }
+                        Err(e) => {
+                            eprintln!("[ODOH] Relay notice (falling back to rotated DoH): {}", e);
+                        }
+                    }
                 }
             }
         }

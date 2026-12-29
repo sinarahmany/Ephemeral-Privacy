@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     Activity,
     AlertTriangle,
@@ -47,9 +48,16 @@
     ja3_shuffle: true,
     hardware_sentinel_enabled: true,
     minimize_to_tray: true,
+    autostart_enabled: false,
+    remember_settings: false,
+    dns_upstream_mode: "auto",
+    custom_doh_url: "",
+    upstream_proxy_enabled: false,
+    upstream_proxy_addr: "127.0.0.1:9050",
     chaff_intensity: "Smokescreen",
     upstream_resolver: "ODoH Relay + Rotated DoH",
     os_proxy_active: true,
+    app_version: "0.2.0",
   });
 
   let metrics = $state({
@@ -148,6 +156,24 @@
   let showBrowserHardening = $state(false);
   let copiedFlag = $state<string | null>(null);
 
+  // Advanced Upstream DNS, SOCKS5 Chaining & Updates
+  let hydratedAdvancedInputs = false;
+  let customDohInput = $state("");
+  let dnsUpstreamError = $state("");
+  let dnsUpstreamNotice = $state("");
+  let upstreamProxyInput = $state("127.0.0.1:9050");
+  let upstreamProxyError = $state("");
+  let upstreamProxyNotice = $state("");
+  let isCheckingUpdates = $state(false);
+  let updateStatus = $state<{
+    current_version: string;
+    latest_version: string;
+    update_available: boolean;
+    release_url: string;
+    release_name: string;
+  } | null>(null);
+  let updateNotice = $state("");
+
   let filteredEvents = $derived.by(() => {
     if (eventFilter === "alerts") {
       return recentEvents.filter((ev) =>
@@ -156,7 +182,7 @@
     }
     if (eventFilter === "network") {
       return recentEvents.filter((ev) =>
-        ["ODOH_RESOLVED", "DOH_RESOLVED", "SNI_FRAGMENTED", "DNS_CHAFF", "SEARCH_CHAFF"].includes(ev.category)
+        ["ODOH_RESOLVED", "DOH_RESOLVED", "SNI_FRAGMENTED", "DNS_CHAFF", "SEARCH_CHAFF", "UPSTREAM_CHAINED"].includes(ev.category)
       );
     }
     return recentEvents;
@@ -176,6 +202,8 @@
         return { label: "Double-Blind DNS", tone: "bg-emerald-500/10 text-emerald-300 border-emerald-500/25" };
       case "DOH_RESOLVED":
         return { label: "Encrypted DNS", tone: "bg-cyan-500/10 text-cyan-300 border-cyan-500/25" };
+      case "UPSTREAM_CHAINED":
+        return { label: "SOCKS5 Chain", tone: "bg-cyan-500/15 text-cyan-200 border-cyan-500/30" };
       case "SNI_FRAGMENTED":
         return { label: "ISP Blinded", tone: "bg-emerald-500/10 text-emerald-300 border-emerald-500/25" };
       case "DNS_CHAFF":
@@ -192,11 +220,78 @@
 
   async function fetchStatus() {
     try {
-      status = await invoke("get_privacy_status");
+      const nextStatus = await invoke<typeof status>("get_privacy_status");
+      status = nextStatus;
+      if (!hydratedAdvancedInputs) {
+        hydratedAdvancedInputs = true;
+        customDohInput = nextStatus.custom_doh_url || "";
+        upstreamProxyInput = nextStatus.upstream_proxy_addr || "127.0.0.1:9050";
+      }
       metrics = await invoke("get_privacy_metrics");
       recentEvents = await invoke("get_recent_events");
     } catch (e) {
       console.error("Failed fetching privacy status:", e);
+    }
+  }
+
+  async function handleSelectDnsMode(mode: string) {
+    dnsUpstreamError = "";
+    dnsUpstreamNotice = "";
+    if (mode === "custom" && !customDohInput.trim()) {
+      status.dns_upstream_mode = "custom";
+      return;
+    }
+    try {
+      await invoke("set_dns_upstream", { mode, customUrl: customDohInput.trim() });
+      dnsUpstreamNotice = "Updated";
+      setTimeout(() => (dnsUpstreamNotice = ""), 2000);
+      await fetchStatus();
+    } catch (e) {
+      dnsUpstreamError = typeof e === "string" ? e : "Could not update DNS resolver.";
+    }
+  }
+
+  async function handleSaveUpstreamProxy(nextEnabled: boolean) {
+    upstreamProxyError = "";
+    upstreamProxyNotice = "";
+    try {
+      await invoke("set_upstream_proxy", {
+        enabled: nextEnabled,
+        addr: upstreamProxyInput.trim()
+      });
+      upstreamProxyNotice = nextEnabled ? "Chaining active" : "Direct exit";
+      setTimeout(() => (upstreamProxyNotice = ""), 2000);
+      await fetchStatus();
+    } catch (e) {
+      upstreamProxyError = typeof e === "string" ? e : "Invalid SOCKS5 host:port.";
+    }
+  }
+
+  async function handleCheckForUpdates() {
+    if (isCheckingUpdates) return;
+    isCheckingUpdates = true;
+    updateNotice = "";
+    try {
+      const res = await invoke<NonNullable<typeof updateStatus>>("check_for_updates");
+      updateStatus = res;
+      if (!res.update_available) {
+        updateNotice = "Up to date";
+        setTimeout(() => (updateNotice = ""), 3000);
+      }
+    } catch {
+      updateNotice = "Check failed";
+      setTimeout(() => (updateNotice = ""), 3000);
+    } finally {
+      isCheckingUpdates = false;
+    }
+  }
+
+  async function handleOpenReleaseUrl() {
+    if (!updateStatus?.release_url) return;
+    try {
+      await openUrl(updateStatus.release_url);
+    } catch (e) {
+      console.error("Failed opening release URL:", e);
     }
   }
 
@@ -569,6 +664,30 @@
           </button>
         </div>
       {/if}
+
+      <!-- Version & Update Check -->
+      <div class="pt-1 flex items-center justify-between px-0.5 text-[11px] font-mono text-zinc-500">
+        <span>v{status.app_version}</span>
+        {#if updateStatus?.update_available}
+          <button
+            onclick={handleOpenReleaseUrl}
+            class="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 transition-colors"
+            title={`Download ${updateStatus.release_name}`}
+          >
+            v{updateStatus.latest_version} ↑
+          </button>
+        {:else if updateNotice}
+          <span class="text-emerald-400/90">{updateNotice}</span>
+        {:else}
+          <button
+            onclick={handleCheckForUpdates}
+            disabled={isCheckingUpdates}
+            class="text-zinc-500 hover:text-zinc-200 disabled:opacity-50 transition-colors"
+          >
+            {isCheckingUpdates ? "Checking..." : "Check updates"}
+          </button>
+        {/if}
+      </div>
     </div>
   </aside>
 
@@ -1023,6 +1142,146 @@
                 >
                   <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.minimize_to_tray ? 'translate-x-5' : ''}"></span>
                 </button>
+              </div>
+
+              <div class="px-5 py-4 flex items-center justify-between gap-6">
+                <div class="space-y-1 min-w-0">
+                  <div class="text-sm font-medium text-zinc-100">Launch at Login</div>
+                  <p class="text-xs text-zinc-400 leading-relaxed">
+                    Automatically start Ephemeral Privacy when you log in to your computer so protection is ready right away.
+                  </p>
+                </div>
+                <button
+                  aria-label="Toggle Launch at Login"
+                  onclick={() => handleToggle("autostart", status.autostart_enabled)}
+                  class="w-11 h-6 rounded-full transition-colors relative shrink-0 {status.autostart_enabled ? 'bg-emerald-500' : 'bg-zinc-700'}"
+                >
+                  <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.autostart_enabled ? 'translate-x-5' : ''}"></span>
+                </button>
+              </div>
+
+              <div class="px-5 py-4 flex items-center justify-between gap-6">
+                <div class="space-y-1 min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-medium text-zinc-100">Remember My Toggles &amp; Custom Rules</span>
+                    <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.04] text-zinc-400 border border-white/[0.06]">Opt-In</span>
+                  </div>
+                  <p class="text-xs text-zinc-400 leading-relaxed">
+                    Saves only your switches, DNS/SOCKS5 config, and allow/block rules locally. Browsing activity &amp; logs stay 100% RAM-only; turning this OFF deletes the config file immediately.
+                  </p>
+                </div>
+                <button
+                  aria-label="Toggle Remember Settings"
+                  onclick={() => handleToggle("remember_settings", status.remember_settings)}
+                  class="w-11 h-6 rounded-full transition-colors relative shrink-0 {status.remember_settings ? 'bg-emerald-500' : 'bg-zinc-700'}"
+                >
+                  <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.remember_settings ? 'translate-x-5' : ''}"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 4: Upstream DNS & SOCKS5 Chaining -->
+          <div class="space-y-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400 px-1">Upstream DNS &amp; Proxy Chaining</h2>
+            <div class="bg-[#0b0f14] border border-white/[0.07] rounded-xl divide-y divide-white/[0.06]">
+              <!-- Custom Upstream DNS Picker -->
+              <div class="p-5 space-y-3">
+                <div class="flex items-center justify-between gap-4">
+                  <div class="space-y-0.5">
+                    <div class="flex items-center gap-2">
+                      <span class="text-sm font-medium text-zinc-100">Encrypted DNS Upstream</span>
+                      {#if dnsUpstreamNotice}
+                        <span class="text-[11px] font-mono text-emerald-400">{dnsUpstreamNotice}</span>
+                      {/if}
+                    </div>
+                    <p class="text-xs text-zinc-400">
+                      Use automatic double-blind ODoH rotation or pin a specific encrypted DoH resolver (like Mullvad, Quad9, NextDNS, or Control D).
+                    </p>
+                  </div>
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  {#each [
+                    { id: "auto", label: "Auto (ODoH + Pool)" },
+                    { id: "mullvad", label: "Mullvad" },
+                    { id: "quad9", label: "Quad9" },
+                    { id: "cloudflare", label: "Cloudflare" },
+                    { id: "libredns", label: "LibreDNS" },
+                    { id: "custom", label: "Custom DoH URL" }
+                  ] as opt (opt.id)}
+                    <button
+                      onclick={() => handleSelectDnsMode(opt.id)}
+                      class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border {status.dns_upstream_mode === opt.id ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-[#050709] text-zinc-400 hover:text-zinc-200 border-white/[0.07]'}"
+                    >
+                      {opt.label}
+                    </button>
+                  {/each}
+                </div>
+                {#if status.dns_upstream_mode === "custom"}
+                  <div class="flex gap-2.5 pt-1">
+                    <input
+                      type="text"
+                      bind:value={customDohInput}
+                      onkeydown={(e) => e.key === "Enter" && handleSelectDnsMode("custom")}
+                      placeholder="https://dns.nextdns.io/your-profile-id"
+                      aria-label="Custom DoH HTTPS URL"
+                      class="flex-1 bg-[#050709] border border-white/[0.08] rounded-lg px-3.5 py-2 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 select-text"
+                    />
+                    <button
+                      onclick={() => handleSelectDnsMode("custom")}
+                      class="px-4 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-medium text-emerald-300 transition-colors shrink-0"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                {/if}
+                {#if dnsUpstreamError}
+                  <p class="text-[11px] text-rose-400">{dnsUpstreamError}</p>
+                {/if}
+              </div>
+
+              <!-- Upstream SOCKS5 Chaining (Tor / Local VPN) -->
+              <div class="p-5 space-y-3">
+                <div class="flex items-center justify-between gap-6">
+                  <div class="space-y-1 min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="text-sm font-medium text-zinc-100">Chain Outbound Traffic to Upstream SOCKS5</span>
+                      <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.04] text-zinc-400 border border-white/[0.06]">Tor / VPN</span>
+                      {#if upstreamProxyNotice}
+                        <span class="text-[11px] font-mono text-emerald-400">{upstreamProxyNotice}</span>
+                      {/if}
+                    </div>
+                    <p class="text-xs text-zinc-400 leading-relaxed">
+                      After local ad/tracker &amp; WebRTC checks pass, forward connections through Tor (<code class="text-zinc-300">127.0.0.1:9050</code>) or a local VPN SOCKS5 port to also hide your IP from websites.
+                    </p>
+                  </div>
+                  <button
+                    aria-label="Toggle Upstream SOCKS5 Chaining"
+                    onclick={() => handleSaveUpstreamProxy(!status.upstream_proxy_enabled)}
+                    class="w-11 h-6 rounded-full transition-colors relative shrink-0 {status.upstream_proxy_enabled ? 'bg-emerald-500' : 'bg-zinc-700'}"
+                  >
+                    <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.upstream_proxy_enabled ? 'translate-x-5' : ''}"></span>
+                  </button>
+                </div>
+                <div class="flex gap-2.5">
+                  <input
+                    type="text"
+                    bind:value={upstreamProxyInput}
+                    onkeydown={(e) => e.key === "Enter" && handleSaveUpstreamProxy(status.upstream_proxy_enabled)}
+                    placeholder="127.0.0.1:9050"
+                    aria-label="Upstream SOCKS5 host and port"
+                    class="flex-1 bg-[#050709] border border-white/[0.08] rounded-lg px-3.5 py-2 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 select-text"
+                  />
+                  <button
+                    onclick={() => handleSaveUpstreamProxy(true)}
+                    class="px-4 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.09] text-xs font-medium text-zinc-200 transition-colors shrink-0"
+                  >
+                    Save &amp; Enable
+                  </button>
+                </div>
+                {#if upstreamProxyError}
+                  <p class="text-[11px] text-rose-400">{upstreamProxyError}</p>
+                {/if}
               </div>
             </div>
           </div>
