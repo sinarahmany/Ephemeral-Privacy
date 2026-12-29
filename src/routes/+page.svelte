@@ -31,7 +31,6 @@
 
   let activeSection = $state<NavSection>("overview");
   let eventFilter = $state<EventFilter>("all");
-  let showQuickGuide = $state(false);
   let activeGlossary = $state<string | null>(null);
   let showTelemetryList = $state(false);
   let showVaultMap = $state(false);
@@ -741,45 +740,176 @@
     <!-- SCROLLABLE CONTENT AREA -->
     <main class="flex-1 overflow-y-auto px-7 py-6">
       {#if activeSection === "overview"}
+        {@const shieldLive = status.os_proxy_active && status.proxy_enabled}
+        {@const streamSpeed = status.chaff_intensity === "HeavyFog" ? "1.35s" : status.chaff_intensity === "Ghost" ? "3.2s" : "2.1s"}
         <div class="max-w-5xl mx-auto space-y-5">
-          <!-- HERO STATUS SURFACE -->
-          <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl p-6">
-            <div class="flex items-start justify-between gap-6">
-              <div class="space-y-2 max-w-xl">
-                <div class="flex items-center gap-2.5">
-                  <span class="w-2.5 h-2.5 rounded-full {status.os_proxy_active && status.proxy_enabled ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
-                  <h1 class="text-xl font-semibold tracking-tight text-zinc-100">
-                    {status.os_proxy_active && status.proxy_enabled ? "Your internet connection is private" : "Privacy shield is paused"}
-                  </h1>
-                </div>
-                <p class="text-[13px] text-zinc-400 leading-relaxed">
-                  {#if status.os_proxy_active && status.proxy_enabled}
-                    Browser &amp; proxy-routed lookups use {status.odoh_enabled ? (metrics.odoh_fallback_active ? "encrypted DoH (ODoH relay fallback)" : "double-blind ODoH DNS relays") : "encrypted DoH"}, trackers are sinkholed locally, and decoy noise masks browsing timing.
-                  {:else}
-                    Automatic OS routing is paused right now. Turn on the system shield above or inside Protections to resume full protection.
-                  {/if}
-                </p>
-
-                <div class="pt-1 flex items-center gap-4">
-                  <button
-                    onclick={() => (showQuickGuide = !showQuickGuide)}
-                    class="text-xs font-medium text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1 transition-colors"
-                  >
-                    <Info class="w-3.5 h-3.5" />
-                    {showQuickGuide ? "Hide beginner guide" : "New to Ephemeral? See what happens behind the scenes"}
-                    {#if showQuickGuide}
-                      <ChevronUp class="w-3.5 h-3.5" />
-                    {:else}
-                      <ChevronDown class="w-3.5 h-3.5" />
+          <!-- COMPACT VISUAL SHIELD CONDUIT HERO -->
+          <section class="relative bg-[#0b0f14] border border-white/[0.07] rounded-xl px-5 py-4 overflow-hidden">
+            <div class="flex items-center justify-between gap-5">
+              <!-- Left: Animated Shield Radar + Concise Status -->
+              <div class="flex items-center gap-4 min-w-0">
+                <div class="relative w-12 h-12 shrink-0 flex items-center justify-center" aria-hidden="true">
+                  <svg viewBox="0 0 64 64" class="w-12 h-12 overflow-visible">
+                    {#if shieldLive}
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="24"
+                        fill="none"
+                        stroke="rgba(16, 185, 129, 0.32)"
+                        stroke-width="1.25"
+                        class="ep-sonar"
+                      />
                     {/if}
-                  </button>
+                    <circle
+                      cx="32"
+                      cy="32"
+                      r="25"
+                      fill="none"
+                      stroke={shieldLive ? "rgba(16, 185, 129, 0.16)" : "rgba(245, 158, 11, 0.2)"}
+                      stroke-width="1"
+                    />
+                    {#if shieldLive}
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="25"
+                        fill="none"
+                        stroke="#34d399"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-dasharray="36 122"
+                        class="ep-orbit"
+                      />
+                    {/if}
+                    <circle
+                      cx="32"
+                      cy="32"
+                      r="17"
+                      fill={shieldLive ? "rgba(16, 185, 129, 0.1)" : "rgba(245, 158, 11, 0.09)"}
+                      stroke={shieldLive ? "rgba(52, 211, 153, 0.35)" : "rgba(251, 191, 36, 0.35)"}
+                      stroke-width="1"
+                    />
+                  </svg>
+                  <ShieldCheck class="w-5 h-5 absolute {shieldLive ? 'text-emerald-400' : 'text-amber-400'}" />
+                </div>
+
+                <div class="min-w-0 space-y-1.5">
+                  <h1 class="text-base font-semibold tracking-tight text-zinc-100 leading-none">
+                    {shieldLive ? "Connection private" : "Shield paused"}
+                  </h1>
+                  <div class="flex items-center gap-1.5 flex-wrap text-[11px] font-mono">
+                    <span class="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.07] {shieldLive ? 'text-emerald-300' : 'text-amber-300'}">
+                      {status.odoh_enabled ? (metrics.odoh_fallback_active ? "DoH Fallback" : "ODoH") : "DoH"}
+                    </span>
+                    <span class="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.07] text-zinc-400">
+                      :1080
+                    </span>
+                    {#if status.upstream_proxy_enabled}
+                      <span class="px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/25 text-cyan-300">
+                        SOCKS5 Chain
+                      </span>
+                    {/if}
+                  </div>
                 </div>
               </div>
 
-              <!-- Decoy Strength Switcher -->
-              <div class="shrink-0 space-y-2 text-right">
-                <div class="text-[11px] font-medium text-zinc-400">Decoy Noise Level</div>
-                <div class="inline-flex p-1 rounded-lg bg-[#050709] border border-white/[0.07]">
+              <!-- Center: Live Animated Encrypted Conduit SVG -->
+              <div class="hidden md:flex flex-1 items-center justify-center max-w-[300px]" aria-hidden="true">
+                <svg
+                  viewBox="0 0 280 54"
+                  class="w-full h-[54px]"
+                  style={`--ep-stream-speed: ${streamSpeed};`}
+                >
+                  <!-- Base conduit rails -->
+                  <path
+                    d="M 16 27 L 264 27"
+                    fill="none"
+                    stroke="rgba(255,255,255,0.08)"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                  <path
+                    d="M 60 27 C 98 27, 108 10, 146 10 L 244 10"
+                    fill="none"
+                    stroke="rgba(34, 211, 238, 0.14)"
+                    stroke-width="1.25"
+                    stroke-linecap="round"
+                  />
+                  <path
+                    d="M 60 27 C 98 27, 108 44, 142 44 L 186 44"
+                    fill="none"
+                    stroke="rgba(245, 158, 11, 0.16)"
+                    stroke-width="1.25"
+                    stroke-linecap="round"
+                  />
+
+                  {#if shieldLive}
+                    <!-- Live encrypted traffic stream -->
+                    <path
+                      d="M 16 27 L 264 27"
+                      fill="none"
+                      stroke="#34d399"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      class="ep-stream"
+                    />
+                    <!-- Decoy chaff stream (when enabled) -->
+                    {#if status.chaff_enabled}
+                      <path
+                        d="M 60 27 C 98 27, 108 10, 146 10 L 244 10"
+                        fill="none"
+                        stroke="#22d3ee"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        class="ep-stream-delayed"
+                      />
+                    {/if}
+                    <!-- Deflected tracker drop marker -->
+                    <circle cx="186" cy="44" r="3" fill="#f59e0b" opacity="0.85" />
+                    <path
+                      d="M 192 40 L 198 48 M 198 40 L 192 48"
+                      stroke="#f59e0b"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                      opacity="0.7"
+                    />
+                  {/if}
+
+                  <!-- Nodes: Mac -> Shield -> Internet -->
+                  <circle cx="16" cy="27" r="4" fill="#0b0f14" stroke="#71717a" stroke-width="1.5" />
+                  <circle
+                    cx="140"
+                    cy="27"
+                    r="6"
+                    fill="#0b0f14"
+                    stroke={shieldLive ? "#34d399" : "#f59e0b"}
+                    stroke-width="1.75"
+                  />
+                  <circle
+                    cx="140"
+                    cy="27"
+                    r="2.2"
+                    fill={shieldLive ? "#34d399" : "#f59e0b"}
+                  />
+                  <circle
+                    cx="264"
+                    cy="27"
+                    r="4"
+                    fill="#0b0f14"
+                    stroke={shieldLive ? "#34d399" : "#52525b"}
+                    stroke-width="1.5"
+                  />
+                  <text x="16" y="47" text-anchor="middle" fill="#71717a" font-size="8.5" font-family="ui-monospace, monospace">MAC</text>
+                  <text x="264" y="47" text-anchor="middle" fill="#71717a" font-size="8.5" font-family="ui-monospace, monospace">WEB</text>
+                  <text x="244" y="6" text-anchor="end" fill="#22d3ee" opacity="0.75" font-size="8" font-family="ui-monospace, monospace">DECOY</text>
+                </svg>
+              </div>
+
+              <!-- Right: Compact Decoy Noise Switcher -->
+              <div class="shrink-0 space-y-1.5 text-right">
+                <div class="text-[11px] font-medium text-zinc-400">Decoy Noise</div>
+                <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07]">
                   {#each [
                     { id: "Ghost", label: "Light" },
                     { id: "Smokescreen", label: "Balanced" },
@@ -787,38 +917,14 @@
                   ] as level}
                     <button
                       onclick={() => handleIntensityChange(level.id)}
-                      class="px-3 py-1.5 rounded-md text-xs font-medium transition-colors {status.chaff_intensity === level.id ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-zinc-400 hover:text-zinc-200 border border-transparent'}"
+                      class="px-2.5 py-1 rounded-md text-xs font-medium transition-colors {status.chaff_intensity === level.id ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-zinc-400 hover:text-zinc-200 border border-transparent'}"
                     >
                       {level.label}
                     </button>
                   {/each}
                 </div>
-                <div class="text-[11px] font-mono text-zinc-500">
-                  {status.odoh_enabled ? (metrics.odoh_fallback_active ? "Encrypted DoH (Relay Fallback)" : "Double-Blind ODoH") : "Encrypted DoH"} · Proxy :1080
-                </div>
               </div>
             </div>
-
-            {#if showQuickGuide}
-              <div class="mt-5 pt-4 border-t border-white/[0.07] grid grid-cols-4 gap-5 text-xs">
-                <div>
-                  <div class="font-medium text-zinc-200 mb-1">1. Hides Sites From ISP</div>
-                  <p class="text-zinc-400 leading-relaxed">Splits encrypted website names so your internet provider cannot build a browsing log.</p>
-                </div>
-                <div>
-                  <div class="font-medium text-zinc-200 mb-1">2. Confuses Ad Profilers</div>
-                  <p class="text-zinc-400 leading-relaxed">Blends harmless decoy lookups into your browsing so tracking profiles break down.</p>
-                </div>
-                <div>
-                  <div class="font-medium text-zinc-200 mb-1">3. Blocks Ads &amp; IP Leaks</div>
-                  <p class="text-zinc-400 leading-relaxed">Drops spyware domains and prevents video/chat apps from leaking your home IP.</p>
-                </div>
-                <div>
-                  <div class="font-medium text-zinc-200 mb-1">4. Guards Camera &amp; Links</div>
-                  <p class="text-zinc-400 leading-relaxed">Alerts on camera/mic activation and removes tracking tags when you copy URLs.</p>
-                </div>
-              </div>
-            {/if}
           </section>
 
           <!-- UNIFIED 4-COLUMN TELEMETRY STRIP -->
@@ -922,9 +1028,9 @@
           <!-- LIVE ACTIVITY STREAM (RAM-ONLY FLAT FEED) -->
           <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden">
             <div class="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between gap-4">
-              <div>
+              <div class="flex items-center gap-2">
+                <span class="w-1.5 h-1.5 rounded-full {shieldLive ? 'bg-emerald-400' : 'bg-zinc-600'}"></span>
                 <h2 class="text-sm font-semibold text-zinc-100">Live Protection Feed</h2>
-                <p class="text-[11px] text-zinc-500">Kept strictly in RAM — zero history ever saved to disk.</p>
               </div>
 
               <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07] text-[11px]">
@@ -952,7 +1058,7 @@
               <div class="max-h-[340px] overflow-y-auto divide-y divide-white/[0.05]">
                 {#each filteredEvents as ev (ev.id)}
                   {@const badge = formatCategoryBadge(ev.category)}
-                  <div class="px-5 py-3 hover:bg-white/[0.02] transition-colors flex items-start justify-between gap-4">
+                  <div class="ep-feed-row px-5 py-3 hover:bg-white/[0.02] transition-colors flex items-start justify-between gap-4">
                     <div class="min-w-0 space-y-1">
                       <div class="flex items-center gap-2.5 flex-wrap">
                         <span class="px-2 py-0.5 rounded border text-[10px] font-medium shrink-0 {badge.tone}">
