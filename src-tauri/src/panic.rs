@@ -35,10 +35,14 @@ pub async fn execute_panic_killswitch(state: Arc<AppState>) -> Result<String, St
         let _ = cb.clear();
     }
 
-    // 4. Purge volatile in-memory log buffer
+    // 4. Purge volatile in-memory log buffer & offender counts
     {
         let mut events = state.recent_events.write().await;
         events.clear();
+    }
+    {
+        let mut counts = state.blocked_domain_counts.write().await;
+        counts.clear();
     }
 
     state

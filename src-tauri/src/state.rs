@@ -1,8 +1,14 @@
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainBlockStat {
+    pub domain: String,
+    pub count: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChaffIntensity {
@@ -65,6 +71,9 @@ pub struct AppState {
     pub custom_doh_url: RwLock<String>,
     pub upstream_proxy_enabled: AtomicBool,
     pub upstream_proxy_addr: RwLock<String>,
+    pub active_profile: RwLock<String>,
+    pub profile_revert_at: AtomicU64,
+    pub profile_timer_gen: AtomicU64,
 
     // Live Hardware Sentinel Status
     pub camera_active: AtomicBool,
@@ -88,6 +97,7 @@ pub struct AppState {
     // Event counter & Circular Log Buffer (max 50 items, strictly RAM)
     pub event_sequence: AtomicU64,
     pub recent_events: Arc<RwLock<VecDeque<PrivacyEvent>>>,
+    pub blocked_domain_counts: RwLock<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -111,6 +121,9 @@ impl AppState {
             custom_doh_url: RwLock::new(String::new()),
             upstream_proxy_enabled: AtomicBool::new(false),
             upstream_proxy_addr: RwLock::new("127.0.0.1:9050".to_string()),
+            active_profile: RwLock::new("everyday".to_string()),
+            profile_revert_at: AtomicU64::new(0),
+            profile_timer_gen: AtomicU64::new(0),
 
             camera_active: AtomicBool::new(false),
             mic_active: AtomicBool::new(false),
@@ -131,6 +144,7 @@ impl AppState {
 
             event_sequence: AtomicU64::new(0),
             recent_events: Arc::new(RwLock::new(VecDeque::with_capacity(60))),
+            blocked_domain_counts: RwLock::new(HashMap::new()),
         }
     }
 
@@ -140,6 +154,16 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+
+        if matches!(category, "TRACKER_BLOCKED" | "WEBRTC_BLOCKED") {
+            let clean = target.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() && clean.contains('.') && clean != "localhost" {
+                let mut counts = self.blocked_domain_counts.write().await;
+                if counts.len() < 500 || counts.contains_key(&clean) {
+                    *counts.entry(clean).or_insert(0) += 1;
+                }
+            }
+        }
 
         let event = PrivacyEvent {
             id: seq,
@@ -155,6 +179,24 @@ impl AppState {
             events.pop_back();
         }
         events.push_front(event);
+    }
+
+    pub async fn get_top_blocked_domains(&self, limit: usize) -> Vec<DomainBlockStat> {
+        let counts = self.blocked_domain_counts.read().await;
+        let mut items: Vec<DomainBlockStat> = counts
+            .iter()
+            .map(|(domain, &count)| DomainBlockStat {
+                domain: domain.clone(),
+                count,
+            })
+            .collect();
+        items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
+        items.truncate(limit);
+        items
+    }
+
+    pub async fn clear_events(&self) {
+        self.recent_events.write().await.clear();
     }
 
     pub async fn get_metrics(&self) -> PrivacyMetrics {

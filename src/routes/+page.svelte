@@ -14,20 +14,24 @@
     Clock,
     Copy,
     Filter,
+    Globe,
     Info,
     Lock,
     Mic,
     Play,
     Radio,
     RefreshCw,
+    Search,
     ShieldAlert,
     ShieldCheck,
     Sliders,
+    Trash2,
     Zap
   } from "@lucide/svelte";
 
-  type NavSection = "overview" | "protections" | "audit" | "tools";
+  type NavSection = "overview" | "map" | "protections" | "audit" | "tools";
   type EventFilter = "all" | "alerts" | "network";
+  type MapFilter = "all" | "protected" | "blocked" | "decoy";
 
   let activeSection = $state<NavSection>("overview");
   let eventFilter = $state<EventFilter>("all");
@@ -57,6 +61,8 @@
     upstream_resolver: "ODoH Relay + Rotated DoH",
     os_proxy_active: true,
     app_version: "0.2.0",
+    active_profile: "everyday",
+    profile_revert_at: 0,
   });
 
   let metrics = $state({
@@ -173,18 +179,134 @@
   } | null>(null);
   let updateNotice = $state("");
 
+  // Live Feed Search, Quick Block/Allow, Profiles Countdown, Network Map & Worst Offenders
+  let feedSearch = $state("");
+  let quickActionFeedback = $state<Record<string, "blocked" | "allowed">>({});
+  let topBlockedDomains = $state<Array<{ domain: string; count: number }>>([]);
+  let mapFilter = $state<MapFilter>("all");
+  let selectedMapDomain = $state<string | null>(null);
+  let nowSec = $state(Math.floor(Date.now() / 1000));
+
+  function isActionableDomain(target: string): boolean {
+    const t = target.trim().toLowerCase();
+    return (
+      t.length >= 4 &&
+      t.includes(".") &&
+      !t.startsWith("http://") &&
+      !t.startsWith("https://") &&
+      !t.startsWith("ram://") &&
+      !t.includes(" ") &&
+      t !== "localhost" &&
+      t !== "127.0.0.1" &&
+      t !== "manual.chaff.trigger" &&
+      t !== "tray.decoy.trigger"
+    );
+  }
+
+  let profileCountdown = $derived.by(() => {
+    if (!status.profile_revert_at || status.profile_revert_at <= nowSec) return "";
+    const rem = status.profile_revert_at - nowSec;
+    const mins = Math.floor(rem / 60);
+    const secs = rem % 60;
+    return `${mins}m ${secs.toString().padStart(2, "0")}s`;
+  });
+
   let filteredEvents = $derived.by(() => {
+    let list = recentEvents;
     if (eventFilter === "alerts") {
-      return recentEvents.filter((ev) =>
+      list = list.filter((ev) =>
         ["TRACKER_BLOCKED", "WEBRTC_BLOCKED", "HARDWARE_ALERT", "PANIC_TRIGGERED"].includes(ev.category)
       );
-    }
-    if (eventFilter === "network") {
-      return recentEvents.filter((ev) =>
+    } else if (eventFilter === "network") {
+      list = list.filter((ev) =>
         ["ODOH_RESOLVED", "DOH_RESOLVED", "SNI_FRAGMENTED", "DNS_CHAFF", "SEARCH_CHAFF", "UPSTREAM_CHAINED"].includes(ev.category)
       );
     }
-    return recentEvents;
+    const q = feedSearch.trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (ev) =>
+          ev.target.toLowerCase().includes(q) ||
+          ev.title.toLowerCase().includes(q) ||
+          ev.details.toLowerCase().includes(q)
+      );
+    }
+    return list;
+  });
+
+  interface NetworkMapNode {
+    domain: string;
+    kind: "protected" | "blocked" | "decoy";
+    hits: number;
+    lastTimestamp: number;
+    x: number;
+    y: number;
+    label: string;
+  }
+
+  let networkMapNodes = $derived.by(() => {
+    const byDomain = new Map<
+      string,
+      { kind: "protected" | "blocked" | "decoy"; hits: number; lastTimestamp: number }
+    >();
+
+    for (const item of topBlockedDomains) {
+      byDomain.set(item.domain, { kind: "blocked", hits: item.count, lastTimestamp: nowSec });
+    }
+
+    for (const ev of recentEvents) {
+      if (!isActionableDomain(ev.target)) continue;
+      const dom = ev.target.trim().toLowerCase();
+      let kind: "protected" | "blocked" | "decoy" = "protected";
+      if (ev.category === "TRACKER_BLOCKED" || ev.category === "WEBRTC_BLOCKED") {
+        kind = "blocked";
+      } else if (ev.category === "DNS_CHAFF" || ev.category === "SEARCH_CHAFF") {
+        kind = "decoy";
+      }
+      const existing = byDomain.get(dom);
+      if (existing) {
+        existing.hits = Math.max(existing.hits + 1, existing.hits);
+        if (kind === "blocked") existing.kind = "blocked";
+        existing.lastTimestamp = Math.max(existing.lastTimestamp, ev.timestamp);
+      } else {
+        byDomain.set(dom, { kind, hits: 1, lastTimestamp: ev.timestamp });
+      }
+    }
+
+    let entries = Array.from(byDomain.entries()).map(([domain, info]) => ({ domain, ...info }));
+    if (mapFilter !== "all") {
+      entries = entries.filter((e) => e.kind === mapFilter);
+    }
+    entries.sort((a, b) => b.hits - a.hits || b.lastTimestamp - a.lastTimestamp);
+    entries = entries.slice(0, 16);
+
+    const cx = 410;
+    const cy = 185;
+    return entries.map((entry, idx): NetworkMapNode => {
+      const inner = idx < 6;
+      const ringCount = inner ? Math.min(entries.length, 6) : Math.max(entries.length - 6, 1);
+      const ringIdx = inner ? idx : idx - 6;
+      const angle = (ringIdx / ringCount) * Math.PI * 2 - Math.PI / 2 + (inner ? 0.25 : 0.55);
+      const rx = inner ? 150 : 300;
+      const ry = inner ? 88 : 148;
+      const x = Math.round(cx + Math.cos(angle) * rx);
+      const y = Math.round(cy + Math.sin(angle) * ry);
+      const shortLabel = entry.domain.length > 22 ? entry.domain.slice(0, 20) + "…" : entry.domain;
+      return {
+        domain: entry.domain,
+        kind: entry.kind,
+        hits: entry.hits,
+        lastTimestamp: entry.lastTimestamp,
+        x,
+        y,
+        label: shortLabel,
+      };
+    });
+  });
+
+  let selectedNode = $derived.by(() => {
+    if (!selectedMapDomain) return null;
+    return networkMapNodes.find((n) => n.domain === selectedMapDomain) ?? null;
   });
 
   function formatCategoryBadge(category: string): { label: string; tone: string } {
@@ -228,8 +350,52 @@
       }
       metrics = await invoke("get_privacy_metrics");
       recentEvents = await invoke("get_recent_events");
+      topBlockedDomains = await invoke("get_top_blocked_domains");
     } catch (e) {
       console.error("Failed fetching privacy status:", e);
+    }
+  }
+
+  async function handleApplyProfile(profile: "everyday" | "stealth" | "call_mode") {
+    try {
+      await invoke("apply_privacy_profile", {
+        profile,
+        durationMins: profile === "call_mode" ? 30 : null
+      });
+      await fetchStatus();
+    } catch (e) {
+      console.error("Failed applying profile:", e);
+    }
+  }
+
+  async function handleClearFeed() {
+    try {
+      await invoke("clear_recent_events");
+      recentEvents = [];
+    } catch (e) {
+      console.error("Failed clearing feed:", e);
+    }
+  }
+
+  async function handleQuickDomainAction(domain: string, action: "block" | "allow") {
+    try {
+      if (action === "block") {
+        customBlockDomains = await invoke<string[]>("add_custom_block_domain", { domain });
+      } else {
+        allowlistDomains = await invoke<string[]>("add_allowlist_domain", { domain });
+      }
+      quickActionFeedback = {
+        ...quickActionFeedback,
+        [domain]: action === "block" ? "blocked" : "allowed",
+      };
+      setTimeout(() => {
+        const next = { ...quickActionFeedback };
+        delete next[domain];
+        quickActionFeedback = next;
+      }, 2200);
+      await fetchStatus();
+    } catch (e) {
+      console.error(`Quick ${action} error:`, e);
     }
   }
 
@@ -527,8 +693,12 @@
     });
 
     const interval = setInterval(fetchStatus, 1500);
+    const clockTick = setInterval(() => {
+      nowSec = Math.floor(Date.now() / 1000);
+    }, 1000);
     return () => {
       clearInterval(interval);
+      clearInterval(clockTick);
       if (unlisten) unlisten();
     };
   });
@@ -563,6 +733,21 @@
         >
           <Activity class="w-4 h-4 {activeSection === 'overview' ? 'text-emerald-400' : 'text-zinc-500'}" />
           <span>Overview</span>
+        </button>
+
+        <button
+          onclick={() => (activeSection = "map")}
+          class="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-[13px] font-medium transition-colors {activeSection === 'map' ? 'bg-white/[0.07] text-zinc-100 border border-white/[0.08]' : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03] border border-transparent'}"
+        >
+          <span class="flex items-center gap-2.5">
+            <Globe class="w-4 h-4 {activeSection === 'map' ? 'text-emerald-400' : 'text-zinc-500'}" />
+            <span>Network Map</span>
+          </span>
+          {#if topBlockedDomains.length > 0}
+            <span class="text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded text-amber-300 bg-amber-500/10">
+              {topBlockedDomains.length}
+            </span>
+          {/if}
         </button>
 
         <button
@@ -906,20 +1091,28 @@
                 </svg>
               </div>
 
-              <!-- Right: Compact Decoy Noise Switcher -->
+              <!-- Right: 1-Click Privacy Profiles (with Auto-Revert Countdown) -->
               <div class="shrink-0 space-y-1.5 text-right">
-                <div class="text-[11px] font-medium text-zinc-400">Decoy Noise</div>
+                <div class="flex items-center justify-end gap-2 text-[11px] font-medium text-zinc-400">
+                  <span>Privacy Profile</span>
+                  {#if status.active_profile === "call_mode" && profileCountdown}
+                    <span class="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 font-mono text-[10px] text-amber-300 tabular-nums">
+                      {profileCountdown}
+                    </span>
+                  {/if}
+                </div>
                 <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07]">
                   {#each [
-                    { id: "Ghost", label: "Light" },
-                    { id: "Smokescreen", label: "Balanced" },
-                    { id: "HeavyFog", label: "Heavy" }
-                  ] as level}
+                    { id: "everyday", label: "Everyday", tip: "Balanced shields + ODoH + WebRTC Shield" },
+                    { id: "stealth", label: "Stealth", tip: "Public Wi-Fi mode: Heavy decoy noise + all shields ON" },
+                    { id: "call_mode", label: "Call 30m", tip: "Relaxes WebRTC for Zoom/Meet for 30 min, then auto-reverts" }
+                  ] as prof (prof.id)}
                     <button
-                      onclick={() => handleIntensityChange(level.id)}
-                      class="px-2.5 py-1 rounded-md text-xs font-medium transition-colors {status.chaff_intensity === level.id ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-zinc-400 hover:text-zinc-200 border border-transparent'}"
+                      onclick={() => handleApplyProfile(prof.id as "everyday" | "stealth" | "call_mode")}
+                      title={prof.tip}
+                      class="px-2.5 py-1 rounded-md text-xs font-medium transition-colors {status.active_profile === prof.id ? (prof.id === 'call_mode' ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30') : 'text-zinc-400 hover:text-zinc-200 border border-transparent'}"
                     >
-                      {level.label}
+                      {prof.label}
                     </button>
                   {/each}
                 </div>
@@ -1027,38 +1220,70 @@
 
           <!-- LIVE ACTIVITY STREAM (RAM-ONLY FLAT FEED) -->
           <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden">
-            <div class="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between gap-4">
+            <div class="px-5 py-3 border-b border-white/[0.06] flex items-center justify-between gap-3 flex-wrap">
               <div class="flex items-center gap-2">
                 <span class="w-1.5 h-1.5 rounded-full {shieldLive ? 'bg-emerald-400' : 'bg-zinc-600'}"></span>
                 <h2 class="text-sm font-semibold text-zinc-100">Live Protection Feed</h2>
               </div>
 
-              <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07] text-[11px]">
-                {#each [
-                  { id: "all", label: "All Events" },
-                  { id: "alerts", label: "Blocks & Alerts" },
-                  { id: "network", label: "Network Stealth" }
-                ] as tab}
+              <div class="flex items-center gap-2">
+                <div class="relative">
+                  <Search class="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    bind:value={feedSearch}
+                    placeholder="Filter domain..."
+                    aria-label="Filter live feed by domain"
+                    class="w-40 bg-[#050709] border border-white/[0.07] rounded-lg pl-8 pr-2.5 py-1 text-[11px] font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/50 select-text"
+                  />
+                </div>
+
+                <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07] text-[11px]">
+                  {#each [
+                    { id: "all", label: "All" },
+                    { id: "alerts", label: "Blocks" },
+                    { id: "network", label: "Stealth" }
+                  ] as tab}
+                    <button
+                      onclick={() => (eventFilter = tab.id as EventFilter)}
+                      class="px-2.5 py-1 rounded-md font-medium transition-colors {eventFilter === tab.id ? 'bg-white/[0.08] text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'}"
+                    >
+                      {tab.label}
+                    </button>
+                  {/each}
+                </div>
+
+                {#if recentEvents.length > 0}
                   <button
-                    onclick={() => (eventFilter = tab.id as EventFilter)}
-                    class="px-2.5 py-1 rounded-md font-medium transition-colors {eventFilter === tab.id ? 'bg-white/[0.08] text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'}"
+                    onclick={handleClearFeed}
+                    title="Clear live RAM feed"
+                    aria-label="Clear live feed"
+                    class="p-1.5 rounded-lg bg-[#050709] hover:bg-white/[0.07] border border-white/[0.07] text-zinc-500 hover:text-zinc-200 transition-colors"
                   >
-                    {tab.label}
+                    <Trash2 class="w-3.5 h-3.5" />
                   </button>
-                {/each}
+                {/if}
               </div>
             </div>
 
             {#if filteredEvents.length === 0}
               <div class="py-12 px-6 text-center text-xs text-zinc-500 space-y-2">
-                <p class="text-zinc-300 font-medium">Waiting for browser or app activity</p>
-                <p>Open any website in Safari or Chrome — encrypted DNS lookups, blocked trackers, and ISP blinding will stream here live.</p>
+                <p class="text-zinc-300 font-medium">
+                  {feedSearch.trim() ? "No matching events" : "Waiting for browser or app activity"}
+                </p>
+                <p>
+                  {feedSearch.trim()
+                    ? "Try a different domain filter or clear the search box."
+                    : "Open any website in Safari or Chrome — encrypted DNS lookups, blocked trackers, and ISP blinding will stream here live."}
+                </p>
               </div>
             {:else}
               <div class="max-h-[340px] overflow-y-auto divide-y divide-white/[0.05]">
                 {#each filteredEvents as ev (ev.id)}
                   {@const badge = formatCategoryBadge(ev.category)}
-                  <div class="ep-feed-row px-5 py-3 hover:bg-white/[0.02] transition-colors flex items-start justify-between gap-4">
+                  {@const actionable = isActionableDomain(ev.target)}
+                  {@const feedback = quickActionFeedback[ev.target]}
+                  <div class="group ep-feed-row px-5 py-3 hover:bg-white/[0.02] transition-colors flex items-start justify-between gap-4">
                     <div class="min-w-0 space-y-1">
                       <div class="flex items-center gap-2.5 flex-wrap">
                         <span class="px-2 py-0.5 rounded border text-[10px] font-medium shrink-0 {badge.tone}">
@@ -1068,14 +1293,212 @@
                       </div>
                       <p class="text-[11px] text-zinc-400 leading-relaxed">{ev.details}</p>
                     </div>
-                    <div class="text-right shrink-0 space-y-1">
-                      <div class="text-[11px] font-mono tabular-nums text-zinc-500">
-                        {new Date(ev.timestamp * 1000).toLocaleTimeString()}
+                    <div class="text-right shrink-0 space-y-1.5">
+                      <div class="flex items-center justify-end gap-2">
+                        {#if actionable}
+                          {#if feedback}
+                            <span class="text-[10px] font-mono px-1.5 py-0.5 rounded {feedback === 'blocked' ? 'bg-amber-500/15 text-amber-300' : 'bg-emerald-500/15 text-emerald-300'}">
+                              {feedback === "blocked" ? "Blocked ✓" : "Allowed ✓"}
+                            </span>
+                          {:else}
+                            <div class="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity inline-flex items-center gap-1">
+                              <button
+                                onclick={() => handleQuickDomainAction(ev.target, "block")}
+                                class="px-1.5 py-0.5 rounded bg-amber-500/10 hover:bg-amber-500/25 border border-amber-500/25 text-[10px] font-medium text-amber-300 transition-colors"
+                              >
+                                Block
+                              </button>
+                              <button
+                                onclick={() => handleQuickDomainAction(ev.target, "allow")}
+                                class="px-1.5 py-0.5 rounded bg-emerald-500/10 hover:bg-emerald-500/25 border border-emerald-500/25 text-[10px] font-medium text-emerald-300 transition-colors"
+                              >
+                                Allow
+                              </button>
+                            </div>
+                          {/if}
+                        {/if}
+                        <span class="text-[11px] font-mono tabular-nums text-zinc-500">
+                          {new Date(ev.timestamp * 1000).toLocaleTimeString()}
+                        </span>
                       </div>
-                      <div class="text-[10px] font-mono text-emerald-400/75 max-w-[190px] truncate">
+                      <div class="text-[10px] font-mono text-emerald-400/75 max-w-[210px] truncate ml-auto">
                         {ev.target}
                       </div>
                     </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </section>
+        </div>
+
+      {:else if activeSection === "map"}
+        <!-- INTERACTIVE LIVE NETWORK MAP & WORST OFFENDERS LEADERBOARD -->
+        <div class="max-w-5xl mx-auto space-y-5">
+          <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between gap-4 flex-wrap">
+              <div class="flex items-center gap-3">
+                <h1 class="text-sm font-semibold text-zinc-100">Live Network Constellation</h1>
+                <div class="flex items-center gap-3 text-[11px] text-zinc-400">
+                  <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Protected</span>
+                  <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-400"></span>Blocked</span>
+                  <span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-cyan-400"></span>Decoy</span>
+                </div>
+              </div>
+
+              <div class="inline-flex p-0.5 rounded-lg bg-[#050709] border border-white/[0.07] text-[11px]">
+                {#each [
+                  { id: "all", label: "All" },
+                  { id: "protected", label: "Protected" },
+                  { id: "blocked", label: "Blocked" },
+                  { id: "decoy", label: "Decoys" }
+                ] as tab}
+                  <button
+                    onclick={() => { mapFilter = tab.id as MapFilter; selectedMapDomain = null; }}
+                    class="px-2.5 py-1 rounded-md font-medium transition-colors {mapFilter === tab.id ? 'bg-white/[0.08] text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'}"
+                  >
+                    {tab.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="relative bg-[#06090d] px-4 py-2">
+              <svg viewBox="0 0 820 370" class="w-full h-[350px] select-none">
+                <!-- Radar orbit guides -->
+                <ellipse cx="410" cy="185" rx="150" ry="88" fill="none" stroke="rgba(255,255,255,0.05)" stroke-dasharray="4 6" />
+                <ellipse cx="410" cy="185" rx="300" ry="148" fill="none" stroke="rgba(255,255,255,0.04)" stroke-dasharray="4 8" />
+
+                <!-- Edges from Mac center to live domain nodes -->
+                {#each networkMapNodes as node (node.domain)}
+                  {@const strokeColor = node.kind === "blocked" ? "#f59e0b" : node.kind === "decoy" ? "#22d3ee" : "#34d399"}
+                  <line
+                    x1="410"
+                    y1="185"
+                    x2={node.x}
+                    y2={node.y}
+                    stroke={strokeColor}
+                    stroke-opacity={selectedMapDomain === node.domain ? "0.75" : "0.28"}
+                    stroke-width={selectedMapDomain === node.domain ? "2" : "1.25"}
+                    stroke-dasharray={node.kind === "blocked" ? "3 5" : "6 10"}
+                    class={node.kind === "blocked" ? "" : "ep-stream"}
+                  />
+                {/each}
+
+                <!-- Center Hub: Your Mac -->
+                <circle cx="410" cy="185" r="30" fill="rgba(16, 185, 129, 0.08)" stroke="rgba(52, 211, 153, 0.35)" stroke-width="1.25" class="ep-sonar" />
+                <circle cx="410" cy="185" r="22" fill="#0b0f14" stroke="#34d399" stroke-width="1.75" />
+                <text x="410" y="183" text-anchor="middle" fill="#e4e4e7" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">MAC</text>
+                <text x="410" y="195" text-anchor="middle" fill="#34d399" font-size="8" font-family="ui-monospace, monospace">:1080</text>
+
+                <!-- Interactive Domain Nodes -->
+                {#each networkMapNodes as node (node.domain)}
+                  {@const fill = node.kind === "blocked" ? "#f59e0b" : node.kind === "decoy" ? "#22d3ee" : "#34d399"}
+                  {@const isSelected = selectedMapDomain === node.domain}
+                  <g
+                    role="button"
+                    tabindex="0"
+                    onclick={() => (selectedMapDomain = isSelected ? null : node.domain)}
+                    onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (selectedMapDomain = isSelected ? null : node.domain)}
+                    class="cursor-pointer"
+                  >
+                    <circle
+                      cx={node.x}
+                      cy={node.y}
+                      r={isSelected ? 10 : Math.min(8, 5 + Math.floor(node.hits / 3))}
+                      fill="#0b0f14"
+                      stroke={fill}
+                      stroke-width={isSelected ? "2.25" : "1.5"}
+                    />
+                    <circle cx={node.x} cy={node.y} r="3" fill={fill} />
+                    <text
+                      x={node.x}
+                      y={node.y > 185 ? node.y + 19 : node.y - 12}
+                      text-anchor="middle"
+                      fill={isSelected ? "#f4f4f5" : "#a1a1aa"}
+                      font-size="9.5"
+                      font-family="ui-monospace, monospace"
+                    >
+                      {node.label}
+                    </text>
+                  </g>
+                {/each}
+              </svg>
+
+              {#if networkMapNodes.length === 0}
+                <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+                  <div class="px-4 py-2 rounded-lg bg-[#0b0f14]/90 border border-white/[0.08] text-xs text-zinc-400">
+                    Browse any website to populate live domain nodes
+                  </div>
+                </div>
+              {/if}
+            </div>
+
+            {#if selectedNode}
+              {@const nodeFeedback = quickActionFeedback[selectedNode.domain]}
+              <div class="px-5 py-3 bg-[#10151c] border-t border-white/[0.06] flex items-center justify-between gap-4 text-xs">
+                <div class="flex items-center gap-3 min-w-0">
+                  <span class="w-2 h-2 rounded-full shrink-0 {selectedNode.kind === 'blocked' ? 'bg-amber-400' : selectedNode.kind === 'decoy' ? 'bg-cyan-400' : 'bg-emerald-400'}"></span>
+                  <span class="font-mono text-zinc-100 truncate">{selectedNode.domain}</span>
+                  <span class="text-[11px] font-mono text-zinc-400">{selectedNode.hits} {selectedNode.hits === 1 ? "hit" : "hits"}</span>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  {#if nodeFeedback}
+                    <span class="text-[11px] font-mono text-emerald-300">
+                      {nodeFeedback === "blocked" ? "Added to Blocklist ✓" : "Added to Allowlist ✓"}
+                    </span>
+                  {:else}
+                    <button
+                      onclick={() => handleQuickDomainAction(selectedNode.domain, "block")}
+                      class="px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-[11px] font-medium text-amber-300 transition-colors"
+                    >
+                      Block Domain
+                    </button>
+                    <button
+                      onclick={() => handleQuickDomainAction(selectedNode.domain, "allow")}
+                      class="px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-medium text-emerald-300 transition-colors"
+                    >
+                      Allow Domain
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </section>
+
+          <!-- WORST OFFENDERS (PER-DOMAIN TRACKER LEADERBOARD) -->
+          <section class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden">
+            <div class="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between">
+              <h2 class="text-sm font-semibold text-zinc-100">Worst Offenders</h2>
+              <span class="text-[11px] font-mono text-zinc-500">Top blocked trackers this session</span>
+            </div>
+
+            {#if topBlockedDomains.length === 0}
+              <div class="py-8 px-6 text-center text-xs text-zinc-500">
+                No trackers blocked yet this session.
+              </div>
+            {:else}
+              {@const maxHits = Math.max(...topBlockedDomains.map((d) => d.count), 1)}
+              <div class="divide-y divide-white/[0.05]">
+                {#each topBlockedDomains as offender (offender.domain)}
+                  {@const pct = Math.max(6, Math.round((offender.count / maxHits) * 100))}
+                  {@const fb = quickActionFeedback[offender.domain]}
+                  <div class="px-5 py-2.5 flex items-center justify-between gap-4 hover:bg-white/[0.02] transition-colors">
+                    <div class="min-w-0 flex-1 space-y-1.5">
+                      <div class="flex items-center justify-between gap-3">
+                        <span class="text-xs font-mono text-zinc-200 truncate">{offender.domain}</span>
+                        <span class="text-xs font-mono tabular-nums text-amber-400 shrink-0">{offender.count} blocked</span>
+                      </div>
+                      <div class="h-1.5 w-full rounded-full bg-white/[0.05] overflow-hidden">
+                        <div class="h-full rounded-full bg-amber-400/75" style={`width: ${pct}%`}></div>
+                      </div>
+                    </div>
+                    <button
+                      onclick={() => handleQuickDomainAction(offender.domain, "allow")}
+                      class="px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-emerald-500/15 border border-white/[0.07] hover:border-emerald-500/30 text-[11px] text-zinc-400 hover:text-emerald-300 transition-colors shrink-0"
+                    >
+                      {fb === "allowed" ? "Allowed ✓" : "Allow"}
+                    </button>
                   </div>
                 {/each}
               </div>

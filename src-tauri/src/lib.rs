@@ -22,7 +22,7 @@ use crate::proxy::sys_proxy::{
     disable_system_proxy, enable_system_proxy, is_system_proxy_active,
 };
 use crate::proxy::ProxyServer;
-use crate::state::{AppState, ChaffIntensity, PrivacyEvent, PrivacyMetrics};
+use crate::state::{AppState, ChaffIntensity, DomainBlockStat, PrivacyEvent, PrivacyMetrics};
 use crate::tray::{setup_tray, TrayController};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -56,6 +56,8 @@ pub struct AppConfigStatus {
     pub upstream_resolver: String,
     pub os_proxy_active: bool,
     pub app_version: String,
+    pub active_profile: String,
+    pub profile_revert_at: u64,
 }
 
 #[tauri::command]
@@ -69,6 +71,7 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
     let dns_upstream_mode = state.dns_upstream_mode.read().await.clone();
     let custom_doh_url = state.custom_doh_url.read().await.clone();
     let upstream_proxy_addr = state.upstream_proxy_addr.read().await.clone();
+    let active_profile = state.active_profile.read().await.clone();
     let (os_proxy_active, autostart_enabled) = tokio::task::spawn_blocking(|| {
         (is_system_proxy_active(1080), autostart::is_autostart_enabled())
     })
@@ -97,6 +100,8 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
         upstream_resolver: resolver_str,
         os_proxy_active,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        active_profile,
+        profile_revert_at: state.profile_revert_at.load(Ordering::Relaxed),
     })
 }
 
@@ -109,6 +114,127 @@ async fn get_privacy_metrics(state: State<'_, Arc<AppState>>) -> Result<PrivacyM
 async fn get_recent_events(state: State<'_, Arc<AppState>>) -> Result<Vec<PrivacyEvent>, String> {
     let events = state.recent_events.read().await;
     Ok(events.iter().cloned().collect())
+}
+
+#[tauri::command]
+async fn clear_recent_events(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.clear_events().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_top_blocked_domains(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<DomainBlockStat>, String> {
+    Ok(state.get_top_blocked_domains(12).await)
+}
+
+#[tauri::command]
+async fn apply_privacy_profile(
+    app: tauri::AppHandle,
+    profile: String,
+    duration_mins: Option<u64>,
+    state: State<'_, Arc<AppState>>,
+    tray: State<'_, Arc<ManagedTray>>,
+) -> Result<String, String> {
+    let clean = profile.trim().to_ascii_lowercase();
+    let timer_gen = state.profile_timer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+    state.profile_revert_at.store(0, Ordering::Relaxed);
+
+    let summary = match clean.as_str() {
+        "everyday" => {
+            state.odoh_enabled.store(true, Ordering::Relaxed);
+            state.sni_fragmentation.store(true, Ordering::Relaxed);
+            state.dns_enabled.store(true, Ordering::Relaxed);
+            state.chaff_enabled.store(true, Ordering::Relaxed);
+            state.ja3_shuffle.store(true, Ordering::Relaxed);
+            state.webrtc_shield.store(true, Ordering::Relaxed);
+            state.hardware_sentinel_enabled.store(true, Ordering::Relaxed);
+            *state.chaff_intensity.write().await = ChaffIntensity::Smokescreen;
+            *state.active_profile.write().await = "everyday".to_string();
+            "Everyday Balanced profile active (ODoH, SNI Split, WebRTC Shield, Balanced Decoys)."
+                .to_string()
+        }
+        "stealth" => {
+            state.odoh_enabled.store(true, Ordering::Relaxed);
+            state.sni_fragmentation.store(true, Ordering::Relaxed);
+            state.dns_enabled.store(true, Ordering::Relaxed);
+            state.chaff_enabled.store(true, Ordering::Relaxed);
+            state.ja3_shuffle.store(true, Ordering::Relaxed);
+            state.webrtc_shield.store(true, Ordering::Relaxed);
+            state.hardware_sentinel_enabled.store(true, Ordering::Relaxed);
+            state.clipboard_cleaner.store(true, Ordering::Relaxed);
+            *state.chaff_intensity.write().await = ChaffIntensity::HeavyFog;
+            *state.active_profile.write().await = "stealth".to_string();
+            "Public Wi-Fi Stealth profile active (Maximum Heavy decoy noise + all shields ON)."
+                .to_string()
+        }
+        "call_mode" => {
+            let mins = duration_mins.unwrap_or(30).clamp(5, 240);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let revert_at = now + mins * 60;
+
+            state.odoh_enabled.store(true, Ordering::Relaxed);
+            state.sni_fragmentation.store(true, Ordering::Relaxed);
+            state.dns_enabled.store(true, Ordering::Relaxed);
+            state.webrtc_shield.store(false, Ordering::Relaxed);
+            state.hardware_sentinel_enabled.store(true, Ordering::Relaxed);
+            *state.chaff_intensity.write().await = ChaffIntensity::Ghost;
+            *state.active_profile.write().await = "call_mode".to_string();
+            state.profile_revert_at.store(revert_at, Ordering::Relaxed);
+
+            let state_bg = state.inner().clone();
+            let tray_bg = tray.inner().clone();
+            let app_bg = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(mins * 60)).await;
+                if state_bg.profile_timer_gen.load(Ordering::Relaxed) != timer_gen {
+                    return;
+                }
+                state_bg.webrtc_shield.store(true, Ordering::Relaxed);
+                state_bg.chaff_enabled.store(true, Ordering::Relaxed);
+                *state_bg.chaff_intensity.write().await = ChaffIntensity::Smokescreen;
+                *state_bg.active_profile.write().await = "everyday".to_string();
+                state_bg.profile_revert_at.store(0, Ordering::Relaxed);
+                if let Ok(guard) = tray_bg.0.lock() {
+                    if let Some(ref ctrl) = *guard {
+                        ctrl.sync_with_state(&state_bg);
+                    }
+                }
+                let _ = settings::persist_if_enabled(&app_bg, &state_bg).await;
+                state_bg
+                    .log_event(
+                        "CONFIG_CHANGE",
+                        "Video Call Mode Expired — Restored Everyday Shield",
+                        "Auto-reverted WebRTC IP Leak Shield and Balanced decoy noise.",
+                        "localhost",
+                    )
+                    .await;
+                let _ = app_bg.emit("privacy-state-changed", ());
+            });
+
+            format!(
+                "Video Call Mode active for {}m (WebRTC relaxed; auto-reverts to Everyday).",
+                mins
+            )
+        }
+        _ => return Err(format!("Unknown privacy profile: {}", profile)),
+    };
+
+    if let Ok(guard) = tray.0.lock() {
+        if let Some(ref ctrl) = *guard {
+            ctrl.sync_with_state(&state);
+        }
+    }
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    state
+        .log_event("CONFIG_CHANGE", "Privacy Profile Applied", &summary, "localhost")
+        .await;
+    let _ = app.emit("privacy-state-changed", ());
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -535,6 +661,9 @@ pub fn run() {
             get_privacy_status,
             get_privacy_metrics,
             get_recent_events,
+            clear_recent_events,
+            get_top_blocked_domains,
+            apply_privacy_profile,
             toggle_feature,
             reassert_system_proxy,
             set_chaff_intensity,
