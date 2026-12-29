@@ -815,37 +815,6 @@ pub fn run() {
                 }
             });
 
-            // Automatically configure OS system proxy on startup if enabled
-            if app_state.proxy_enabled.load(Ordering::Relaxed) {
-                if let Err(e) = enable_system_proxy(1080) {
-                    eprintln!("Warning: could not set OS system proxy on startup: {}", e);
-                } else {
-                    println!("[SYSTEM] Configured OS proxy to 127.0.0.1:1080");
-                }
-            }
-
-            // Start background clipboard monitor (uses thread::spawn internally)
-            start_clipboard_monitor(app_state.clone());
-
-            // Start Hardware Snooping Sentinel (Camera & Microphone watchdog)
-            start_hardware_sentinel(app_state.clone());
-
-            // Sync community ad/tracker blocklists strictly into volatile RAM
-            crate::dns::sinkhole::spawn_blocklist_sync(app_state.clone());
-
-            // Log startup
-            let state_clone = app_state.clone();
-            tauri::async_runtime::spawn(async move {
-                state_clone
-                    .log_event(
-                        "SYSTEM_STARTUP",
-                        "Ephemeral Privacy Suite Initialized",
-                        "Proxy :1080, ODoH Relay DNS :5300, WebRTC Shield & Hardware Watchdog active.",
-                        "127.0.0.1",
-                    )
-                    .await;
-            });
-
             async fn graceful_signal_shutdown(app: tauri::AppHandle) {
                 let _ = tokio::task::spawn_blocking(disable_system_proxy).await;
                 app.exit(0);
@@ -854,7 +823,8 @@ pub fn run() {
                 std::process::exit(0);
             }
 
-            // Register graceful termination cleanup to ensure proxy is reset and process exits cleanly on signals
+            // Register graceful termination cleanup BEFORE configuring system proxies so even an
+            // early SIGINT/SIGTERM/SIGHUP always restores every touched Wi-Fi / VPN proxy.
             let sig_int_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
@@ -882,6 +852,111 @@ pub fn run() {
                     }
                 });
             }
+
+            // Automatically configure OS system proxy on startup (non-blocking) if enabled
+            if app_state.proxy_enabled.load(Ordering::Relaxed) {
+                let startup_proxy_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match tokio::task::spawn_blocking(|| enable_system_proxy(1080)).await {
+                        Ok(Ok(())) => {
+                            println!("[SYSTEM] Configured OS proxy to 127.0.0.1:1080");
+                            let _ = startup_proxy_app.emit("privacy-state-changed", ());
+                        }
+                        Ok(Err(e)) => {
+                            eprintln!("Warning: could not set OS system proxy on startup: {}", e);
+                        }
+                        Err(e) => {
+                            eprintln!("Warning: startup proxy task failed: {}", e);
+                        }
+                    }
+                });
+            }
+
+            // Watchdog: when a VPN connects or the primary network interface changes, macOS can
+            // switch `PrimaryService` to a VPN `utun` interface whose proxy was off. Re-apply
+            // `127.0.0.1:1080` automatically so ad/tracker blocking stays active over the VPN.
+            #[cfg(target_os = "macos")]
+            {
+                let watchdog_state = app_state.clone();
+                let watchdog_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut override_warned = false;
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(8));
+                    interval.tick().await; // skip immediate tick right after startup
+                    loop {
+                        interval.tick().await;
+                        if !watchdog_state.proxy_enabled.load(Ordering::Relaxed) {
+                            override_warned = false;
+                            continue;
+                        }
+                        let active = tokio::task::spawn_blocking(|| is_system_proxy_active(1080))
+                            .await
+                            .unwrap_or(true);
+                        if active {
+                            if override_warned {
+                                override_warned = false;
+                                let _ = watchdog_app.emit("privacy-state-changed", ());
+                            }
+                            continue;
+                        }
+
+                        // Proxy disappeared from global scutil state (e.g. VPN connected) — re-apply
+                        let recovered = tokio::task::spawn_blocking(|| {
+                            let _ = enable_system_proxy(1080);
+                            is_system_proxy_active(1080)
+                        })
+                        .await
+                        .unwrap_or(false);
+
+                        if recovered {
+                            override_warned = false;
+                            watchdog_state
+                                .log_event(
+                                    "SYSTEM_PROXY",
+                                    "Re-applied proxy after VPN / network switch",
+                                    "Kept 127.0.0.1:1080 active on the new primary / VPN service.",
+                                    "127.0.0.1",
+                                )
+                                .await;
+                            let _ = watchdog_app.emit("privacy-state-changed", ());
+                        } else if !override_warned {
+                            override_warned = true;
+                            watchdog_state
+                                .log_event(
+                                    "VPN_PROXY_OVERRIDE",
+                                    "VPN is overriding macOS global proxy",
+                                    "Your VPN tunnel took over system proxy settings. Set HTTP/HTTPS proxy to 127.0.0.1:1080 in your browser (or disable VPN split-DNS/override) to keep ad blocking active while on VPN.",
+                                    "127.0.0.1",
+                                )
+                                .await;
+                            let _ = watchdog_app.emit("privacy-state-changed", ());
+                        }
+                    }
+                });
+            }
+
+            // Start background clipboard monitor (uses thread::spawn internally)
+            start_clipboard_monitor(app_state.clone());
+
+            // Start Hardware Snooping Sentinel (Camera & Microphone watchdog)
+            start_hardware_sentinel(app_state.clone());
+
+            // Sync community ad/tracker blocklists strictly into volatile RAM
+            crate::dns::sinkhole::spawn_blocklist_sync(app_state.clone());
+
+            // Log startup
+            let state_clone = app_state.clone();
+            tauri::async_runtime::spawn(async move {
+                state_clone
+                    .log_event(
+                        "SYSTEM_STARTUP",
+                        "Ephemeral Privacy Suite Initialized",
+                        "Proxy :1080, ODoH Relay DNS :5300, WebRTC Shield & Hardware Watchdog active.",
+                        "127.0.0.1",
+                    )
+                    .await;
+            });
 
             Ok(())
         })
