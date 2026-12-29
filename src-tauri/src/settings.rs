@@ -27,6 +27,8 @@ pub struct PersistedSettings {
     pub upstream_proxy_addr: String,
     pub allowlist_domains: Vec<String>,
     pub custom_blocklist_domains: Vec<String>,
+    #[serde(default)]
+    pub filter_lists: Option<Vec<sinkhole::FilterListSource>>,
 }
 
 fn settings_file_path(app: &AppHandle) -> Option<PathBuf> {
@@ -103,6 +105,9 @@ pub async fn load_persisted_settings(
     for dom in &cfg.custom_blocklist_domains {
         let _ = sinkhole::add_custom_block_domain(dom);
     }
+    if let Some(lists) = cfg.filter_lists {
+        sinkhole::replace_filter_lists(lists);
+    }
     state
         .blocklist_rules
         .store(sinkhole::total_blocklist_rules() as u64, Ordering::Relaxed);
@@ -148,6 +153,7 @@ pub async fn persist_if_enabled(app: &AppHandle, state: &AppState) -> Result<(),
         upstream_proxy_addr: state.upstream_proxy_addr.read().await.clone(),
         allowlist_domains: sinkhole::list_allowlist_domains(),
         custom_blocklist_domains: sinkhole::list_custom_block_domains(),
+        filter_lists: Some(sinkhole::list_filter_lists()),
     };
 
     let json = serde_json::to_string_pretty(&cfg)

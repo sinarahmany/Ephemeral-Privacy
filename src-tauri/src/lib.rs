@@ -568,8 +568,79 @@ async fn remove_custom_block_domain(
 }
 
 #[tauri::command]
-async fn refresh_blocklists_now(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
-    crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await
+async fn refresh_blocklists_now(
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<u64, String> {
+    let total = crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await?;
+    doh_pool.clear_cache().await;
+    Ok(total)
+}
+
+#[tauri::command]
+fn get_filter_lists() -> Vec<crate::dns::sinkhole::FilterListSource> {
+    crate::dns::sinkhole::list_filter_lists()
+}
+
+#[tauri::command]
+async fn toggle_filter_list(
+    app: tauri::AppHandle,
+    id: String,
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<crate::dns::sinkhole::FilterListSource>, String> {
+    crate::dns::sinkhole::toggle_filter_list(&id, enabled)?;
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    let _ = crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await;
+    doh_pool.clear_cache().await;
+    let _ = app.emit("privacy-state-changed", ());
+    Ok(crate::dns::sinkhole::list_filter_lists())
+}
+
+#[tauri::command]
+async fn add_filter_list(
+    app: tauri::AppHandle,
+    name: String,
+    url: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<crate::dns::sinkhole::FilterListSource>, String> {
+    crate::dns::sinkhole::add_filter_list(&name, &url)?;
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    let _ = crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await;
+    doh_pool.clear_cache().await;
+    let _ = app.emit("privacy-state-changed", ());
+    Ok(crate::dns::sinkhole::list_filter_lists())
+}
+
+#[tauri::command]
+async fn remove_filter_list(
+    app: tauri::AppHandle,
+    id: String,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<crate::dns::sinkhole::FilterListSource>, String> {
+    crate::dns::sinkhole::remove_filter_list(&id)?;
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    let _ = crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await;
+    doh_pool.clear_cache().await;
+    let _ = app.emit("privacy-state-changed", ());
+    Ok(crate::dns::sinkhole::list_filter_lists())
+}
+
+#[tauri::command]
+async fn reset_default_filter_lists(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    doh_pool: State<'_, DohPool>,
+) -> Result<Vec<crate::dns::sinkhole::FilterListSource>, String> {
+    crate::dns::sinkhole::reset_default_filter_lists();
+    let _ = settings::persist_if_enabled(&app, &state).await;
+    let _ = crate::dns::sinkhole::sync_community_blocklists_once(state.inner().clone()).await;
+    doh_pool.clear_cache().await;
+    let _ = app.emit("privacy-state-changed", ());
+    Ok(crate::dns::sinkhole::list_filter_lists())
 }
 
 #[tauri::command]
@@ -684,7 +755,12 @@ pub fn run() {
             get_custom_blocklist_domains,
             add_custom_block_domain,
             remove_custom_block_domain,
-            refresh_blocklists_now
+            refresh_blocklists_now,
+            get_filter_lists,
+            toggle_filter_list,
+            add_filter_list,
+            remove_filter_list,
+            reset_default_filter_lists
         ])
         .setup(move |app| {
             // Load opt-in persisted preferences if user previously enabled `remember_settings`

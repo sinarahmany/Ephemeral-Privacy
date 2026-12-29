@@ -1,5 +1,179 @@
 use aho_corasick::AhoCorasick;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterListSource {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub url: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub rule_count: usize,
+    pub last_updated: u64,
+    pub last_error: Option<String>,
+}
+
+pub fn default_filter_lists() -> Vec<FilterListSource> {
+    vec![
+        FilterListSource {
+            id: "hagezi-pro".into(),
+            name: "HaGeZi Multi PRO".into(),
+            category: "Ads & Trackers".into(),
+            url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt".into(),
+            enabled: true,
+            is_default: true,
+            rule_count: 0,
+            last_updated: 0,
+            last_error: None,
+        },
+        FilterListSource {
+            id: "adguard-dns".into(),
+            name: "AdGuard DNS Filter".into(),
+            category: "Ads & Trackers".into(),
+            url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt".into(),
+            enabled: true,
+            is_default: true,
+            rule_count: 0,
+            last_updated: 0,
+            last_error: None,
+        },
+        FilterListSource {
+            id: "oisd-big".into(),
+            name: "OISD Big".into(),
+            category: "Ads & Trackers".into(),
+            url: "https://big.oisd.nl/domainswild".into(),
+            enabled: true,
+            is_default: true,
+            rule_count: 0,
+            last_updated: 0,
+            last_error: None,
+        },
+        FilterListSource {
+            id: "stevenblack-hosts".into(),
+            name: "StevenBlack Unified Hosts".into(),
+            category: "Ads & Malware".into(),
+            url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts".into(),
+            enabled: true,
+            is_default: true,
+            rule_count: 0,
+            last_updated: 0,
+            last_error: None,
+        },
+        FilterListSource {
+            id: "peter-lowe".into(),
+            name: "Peter Lowe's Ad & Tracking Servers".into(),
+            category: "Ads & Trackers".into(),
+            url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext".into(),
+            enabled: true,
+            is_default: true,
+            rule_count: 0,
+            last_updated: 0,
+            last_error: None,
+        },
+        FilterListSource {
+            id: "hagezi-tif".into(),
+            name: "HaGeZi Threat Intelligence (Mini)".into(),
+            category: "Malware & Phishing".into(),
+            url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt".into(),
+            enabled: true,
+            is_default: true,
+            rule_count: 0,
+            last_updated: 0,
+            last_error: None,
+        },
+    ]
+}
+
+static FILTER_LISTS: std::sync::OnceLock<std::sync::RwLock<Vec<FilterListSource>>> =
+    std::sync::OnceLock::new();
+
+fn filter_lists_store() -> &'static std::sync::RwLock<Vec<FilterListSource>> {
+    FILTER_LISTS.get_or_init(|| std::sync::RwLock::new(default_filter_lists()))
+}
+
+pub fn list_filter_lists() -> Vec<FilterListSource> {
+    filter_lists_store()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| default_filter_lists())
+}
+
+pub fn replace_filter_lists(lists: Vec<FilterListSource>) {
+    if let Ok(mut guard) = filter_lists_store().write() {
+        *guard = lists;
+    }
+}
+
+pub fn toggle_filter_list(id: &str, enabled: bool) -> Result<Vec<FilterListSource>, String> {
+    let mut guard = filter_lists_store()
+        .write()
+        .map_err(|_| "Filter list lock poisoned".to_string())?;
+    let item = guard
+        .iter_mut()
+        .find(|l| l.id == id)
+        .ok_or_else(|| format!("Filter list '{}' not found", id))?;
+    item.enabled = enabled;
+    Ok(guard.clone())
+}
+
+pub fn add_filter_list(name: &str, url: &str) -> Result<Vec<FilterListSource>, String> {
+    let clean_name = name.trim();
+    let clean_url = url.trim();
+    if clean_name.is_empty() {
+        return Err("Enter a name for the filter list".to_string());
+    }
+    let parsed = url::Url::parse(clean_url)
+        .map_err(|_| "Enter a valid https:// filter list URL".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Filter list URL must use https:// with a valid hostname".to_string());
+    }
+
+    let mut guard = filter_lists_store()
+        .write()
+        .map_err(|_| "Filter list lock poisoned".to_string())?;
+    if guard.iter().any(|l| l.url.eq_ignore_ascii_case(clean_url)) {
+        return Err("A filter list with this URL already exists".to_string());
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    guard.push(FilterListSource {
+        id: format!("custom-{}", now),
+        name: clean_name.to_string(),
+        category: "Custom".to_string(),
+        url: clean_url.to_string(),
+        enabled: true,
+        is_default: false,
+        rule_count: 0,
+        last_updated: 0,
+        last_error: None,
+    });
+    Ok(guard.clone())
+}
+
+pub fn remove_filter_list(id: &str) -> Result<Vec<FilterListSource>, String> {
+    let mut guard = filter_lists_store()
+        .write()
+        .map_err(|_| "Filter list lock poisoned".to_string())?;
+    let before = guard.len();
+    guard.retain(|l| l.id != id);
+    if guard.len() == before {
+        return Err(format!("Filter list '{}' not found", id));
+    }
+    Ok(guard.clone())
+}
+
+pub fn reset_default_filter_lists() -> Vec<FilterListSource> {
+    let defaults = default_filter_lists();
+    if let Ok(mut guard) = filter_lists_store().write() {
+        *guard = defaults.clone();
+    }
+    defaults
+}
 
 // Comprehensive high-impact ad & tracking domain roots
 pub static TRACKER_PATTERNS: &[&str] = &[
@@ -486,94 +660,158 @@ pub fn match_tracker(domain: &str) -> Option<String> {
     match_dynamic_domain(&clean)
 }
 
-/// Parses plain-domain or `*.domain` wildcard filter lists cleanly into a HashSet.
-fn parse_blocklist_into(raw: &str, out: &mut std::collections::HashSet<String>) {
+/// Parses AdBlock/AdGuard (`||domain^`), wildcard (`*.domain`), hosts (`0.0.0.0 domain`),
+/// and plain domain filter lists cleanly into a HashSet, returning the number of parsed rules.
+fn parse_blocklist_into(raw: &str, out: &mut std::collections::HashSet<String>) -> usize {
+    let mut count = 0usize;
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        let mut trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('!')
+            || trimmed.starts_with('[')
+            || trimmed.starts_with("@@")
+        {
             continue;
         }
-        let without_wild = trimmed.strip_prefix("*.").unwrap_or(trimmed);
-        // Handle optional `/etc/hosts` format (`0.0.0.0 tracker.com`) safely just in case
-        let candidate = if without_wild.starts_with("0.0.0.0 ") || without_wild.starts_with("127.0.0.1 ") {
-            without_wild
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("")
+        // Strip inline comments (`0.0.0.0 tracker.com # comment`)
+        if let Some(idx) = trimmed.find(" #") {
+            trimmed = trimmed[..idx].trim();
+        }
+        // Skip cosmetic/element-hiding rules (`example.com##.ad`)
+        if trimmed.contains("##") || trimmed.contains("#@#") || trimmed.contains("#?#") {
+            continue;
+        }
+
+        let candidate = if let Some(rest) = trimmed.strip_prefix("||") {
+            // AdBlock Plus / AdGuard DNS domain rule: `||doubleclick.net^` or `||ads.example.com^$important`
+            let end = rest
+                .find(|c: char| matches!(c, '^' | '/' | '$' | '*'))
+                .unwrap_or(rest.len());
+            // Skip path-specific rules (`||example.com/ads.js`) so we don't accidentally block the whole root domain
+            if rest.as_bytes().get(end) == Some(&b'/') {
+                continue;
+            }
+            &rest[..end]
+        } else if let Some(rest) = trimmed.strip_prefix("*.") {
+            rest
+        } else if trimmed.starts_with("0.0.0.0 ")
+            || trimmed.starts_with("127.0.0.1 ")
+            || trimmed.starts_with("::1 ")
+            || trimmed.starts_with(":: ")
+        {
+            trimmed.split_whitespace().nth(1).unwrap_or("")
         } else {
-            without_wild
+            trimmed
         };
 
-        let clean = candidate.trim_end_matches('.').to_ascii_lowercase();
+        let clean = candidate.trim_matches('.').to_ascii_lowercase();
         if clean.len() >= 4
             && clean.contains('.')
             && !clean.contains(' ')
             && !clean.contains('/')
             && !clean.contains(':')
+            && !clean.contains('*')
+            && !clean.contains('$')
             && clean != "localhost"
             && clean != "localhost.localdomain"
+            && clean != "broadcasthost"
+            && clean != "local"
         {
             out.insert(clean);
+            count += 1;
         }
     }
+    count
 }
 
-/// Performs a single on-demand sync of community ad/tracker blocklists strictly into volatile RAM.
+/// Fetches all enabled filter lists in parallel strictly into volatile RAM (zero disk storage),
+/// updating each source's live rule count, timestamp, and status.
 pub async fn sync_community_blocklists_once(
     state: std::sync::Arc<crate::state::AppState>,
 ) -> Result<u64, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(6))
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent("EphemeralPrivacySuite/1.0")
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(25))
+        .user_agent("EphemeralPrivacySuite/0.2")
         .build()
         .map_err(|e| format!("Failed creating blocklist HTTP client: {}", e))?;
 
-    let mut texts: Vec<String> = Vec::new();
+    let sources = list_filter_lists();
+    let enabled_sources: Vec<FilterListSource> =
+        sources.iter().filter(|s| s.enabled).cloned().collect();
 
-    // 1. Compact curated root adserver list (fast ~40 KB download)
-    let yoyo_url = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=nohtml&showintro=0&mimetype=plaintext";
-    if let Ok(resp) = client.get(yoyo_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.text().await {
-                texts.push(body);
-            }
+    if enabled_sources.is_empty() {
+        if let Ok(mut guard) = dynamic_blocklist().write() {
+            guard.clear();
+            guard.shrink_to_fit();
         }
+        DYNAMIC_RULE_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        let total = total_blocklist_rules() as u64;
+        state
+            .blocklist_rules
+            .store(total, std::sync::atomic::Ordering::Relaxed);
+        return Ok(total);
     }
 
-    // 2. Comprehensive community blocklist (HaGeZi Multi PRO -> OISD Small -> HaGeZi Light)
-    let broad_urls = [
-        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
-        "https://small.oisd.nl/domainswild",
-        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
-    ];
-    for url in broad_urls {
-        if let Ok(resp) = client.get(url).send().await {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.text().await {
-                    if !body.is_empty() {
-                        texts.push(body);
-                        break;
-                    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for src in enabled_sources {
+        let c = client.clone();
+        join_set.spawn(async move {
+            match c.get(&src.url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(body) if !body.is_empty() => (src.id, Ok(body)),
+                    Ok(_) => (src.id, Err("Empty filter list response".to_string())),
+                    Err(e) => (src.id, Err(format!("Read error: {}", e))),
+                },
+                Ok(resp) => (src.id, Err(format!("HTTP {}", resp.status()))),
+                Err(e) => (src.id, Err(format!("Network error: {}", e))),
+            }
+        });
+    }
+
+    let mut fetched: Vec<(String, String)> = Vec::new();
+    let mut errors: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((id, outcome)) = res {
+            match outcome {
+                Ok(body) => fetched.push((id, body)),
+                Err(err) => {
+                    errors.insert(id, err);
                 }
             }
         }
     }
 
-    if texts.is_empty() {
-        return Err("Could not reach community blocklist sources".to_string());
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    if fetched.is_empty() {
+        if let Ok(mut guard) = filter_lists_store().write() {
+            for item in guard.iter_mut() {
+                if let Some(err) = errors.get(&item.id) {
+                    item.last_error = Some(err.clone());
+                }
+            }
+        }
+        return Err("Could not reach any enabled filter list sources".to_string());
     }
 
-    let sorted_compact = tokio::task::spawn_blocking(move || {
-        let mut set = std::collections::HashSet::with_capacity(240_000);
-        for text in texts {
-            parse_blocklist_into(&text, &mut set);
+    let (sorted_compact, per_list_counts) = tokio::task::spawn_blocking(move || {
+        let mut set = std::collections::HashSet::with_capacity(550_000);
+        let mut counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (id, text) in fetched {
+            let parsed = parse_blocklist_into(&text, &mut set);
+            counts.insert(id, parsed);
         }
         let mut compact: Vec<Box<str>> = set.into_iter().map(String::into_boxed_str).collect();
         compact.sort_unstable();
         compact.shrink_to_fit();
-        compact
+        (compact, counts)
     })
     .await
     .map_err(|e| format!("Blocklist parse worker failed: {}", e))?;
@@ -582,6 +820,21 @@ pub async fn sync_community_blocklists_once(
     if let Ok(mut guard) = dynamic_blocklist().write() {
         *guard = sorted_compact;
     }
+    if let Ok(mut guard) = filter_lists_store().write() {
+        for item in guard.iter_mut() {
+            if !item.enabled {
+                item.rule_count = 0;
+                item.last_error = None;
+            } else if let Some(&cnt) = per_list_counts.get(&item.id) {
+                item.rule_count = cnt;
+                item.last_updated = now_secs;
+                item.last_error = None;
+            } else if let Some(err) = errors.get(&item.id) {
+                item.last_error = Some(err.clone());
+            }
+        }
+    }
+
     DYNAMIC_RULE_COUNT.store(dynamic_count, std::sync::atomic::Ordering::Relaxed);
     let total = total_blocklist_rules() as u64;
     state
@@ -591,10 +844,11 @@ pub async fn sync_community_blocklists_once(
     state
         .log_event(
             "SYSTEM_BLOCKLIST",
-            "Community Ad & Tracker Filters Synced (RAM Only)",
+            "Filter Lists Auto-Synced (RAM Only)",
             &format!(
-                "Loaded {} community + {} built-in domain rules ({} total) in volatile memory — zero disk storage.",
+                "Loaded {} deduplicated rules from {} lists + {} built-in ({} total) in volatile memory.",
                 dynamic_count,
+                per_list_counts.len(),
                 *UNIQUE_STATIC_RULE_COUNT,
                 total
             ),
@@ -708,9 +962,12 @@ mod extended_sinkhole_tests {
 
     #[test]
     fn test_parse_blocklist_formats_and_suffix_walk() {
-        let sample = "# comment\r\n*.tracker-wild.example\r\nad-host.example\n0.0.0.0 metrics-hosts.example\nlocalhost\n";
+        let sample = "# comment\r\n! adguard comment\n[Adblock Plus 2.0]\n||adguard-abp.example^\n||path-only.example/ads.js^\n@@||exception.example^\n*.tracker-wild.example\r\nad-host.example\n0.0.0.0 metrics-hosts.example # inline note\nexample.com##.banner\nlocalhost\n";
         let mut set = std::collections::HashSet::new();
         parse_blocklist_into(sample, &mut set);
+        assert!(set.contains("adguard-abp.example"));
+        assert!(!set.contains("path-only.example"));
+        assert!(!set.contains("exception.example"));
         assert!(set.contains("tracker-wild.example"));
         assert!(set.contains("ad-host.example"));
         assert!(set.contains("metrics-hosts.example"));

@@ -157,6 +157,24 @@
   let isRefreshingFilters = $state(false);
   let filterRefreshNotice = $state("");
 
+  // Auto-Updating Community & Custom Filter Lists
+  interface FilterListSource {
+    id: string;
+    name: string;
+    category: string;
+    url: string;
+    enabled: boolean;
+    is_default: boolean;
+    rule_count: number;
+    last_updated: number;
+    last_error: string | null;
+  }
+  let filterLists = $state<FilterListSource[]>([]);
+  let newFilterName = $state("");
+  let newFilterUrl = $state("");
+  let newFilterError = $state("");
+  let isMutatingFilterList = $state(false);
+
   // Browser Hardening Guide (QUIC / WebRTC UDP)
   let showBrowserHardening = $state(false);
   let copiedFlag = $state<string | null>(null);
@@ -608,8 +626,76 @@
     try {
       allowlistDomains = await invoke<string[]>("get_allowlist_domains");
       customBlockDomains = await invoke<string[]>("get_custom_blocklist_domains");
+      filterLists = await invoke<FilterListSource[]>("get_filter_lists");
     } catch (e) {
       console.error("Failed loading custom domain rules:", e);
+    }
+  }
+
+  async function handleToggleFilterList(id: string, currentEnabled: boolean) {
+    if (isMutatingFilterList) return;
+    isMutatingFilterList = true;
+    newFilterError = "";
+    try {
+      filterLists = await invoke<FilterListSource[]>("toggle_filter_list", {
+        id,
+        enabled: !currentEnabled,
+      });
+      await fetchStatus();
+    } catch (e) {
+      newFilterError = typeof e === "string" ? e : "Failed toggling filter list.";
+    } finally {
+      isMutatingFilterList = false;
+    }
+  }
+
+  async function handleAddFilterList() {
+    if (isMutatingFilterList) return;
+    newFilterError = "";
+    const name = newFilterName.trim();
+    const url = newFilterUrl.trim();
+    if (!name || !url) {
+      newFilterError = "Enter both a list name and an https:// URL.";
+      return;
+    }
+    isMutatingFilterList = true;
+    try {
+      filterLists = await invoke<FilterListSource[]>("add_filter_list", { name, url });
+      newFilterName = "";
+      newFilterUrl = "";
+      await fetchStatus();
+    } catch (e) {
+      newFilterError = typeof e === "string" ? e : "Could not add filter list.";
+    } finally {
+      isMutatingFilterList = false;
+    }
+  }
+
+  async function handleRemoveFilterList(id: string) {
+    if (isMutatingFilterList) return;
+    isMutatingFilterList = true;
+    newFilterError = "";
+    try {
+      filterLists = await invoke<FilterListSource[]>("remove_filter_list", { id });
+      await fetchStatus();
+    } catch (e) {
+      newFilterError = typeof e === "string" ? e : "Could not delete filter list.";
+    } finally {
+      isMutatingFilterList = false;
+    }
+  }
+
+  async function handleResetDefaultLists() {
+    if (isMutatingFilterList) return;
+    isMutatingFilterList = true;
+    newFilterError = "";
+    try {
+      filterLists = await invoke<FilterListSource[]>("reset_default_filter_lists");
+      await fetchStatus();
+    } catch (e) {
+      newFilterError = typeof e === "string" ? e : "Could not reset defaults.";
+    } finally {
+      isMutatingFilterList = false;
     }
   }
 
@@ -654,6 +740,7 @@
     filterRefreshNotice = "";
     try {
       const count = await invoke<number>("refresh_blocklists_now");
+      filterLists = await invoke<FilterListSource[]>("get_filter_lists");
       filterRefreshNotice = `Synced ${count.toLocaleString()} RAM rules`;
       await fetchStatus();
       setTimeout(() => {
@@ -1815,24 +1902,137 @@
             </div>
           </div>
 
-          <!-- Group 4: Custom Domain Rules (RAM-Only Allowlist & Blocklist) -->
+          <!-- Group 5: Ad & Tracker Filter Lists (Auto-Updated Every 6h) -->
           <div class="space-y-2">
-            <div class="flex items-center justify-between px-1">
-              <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Custom Domain Rules (RAM Only)</h2>
-              <div class="flex items-center gap-2.5">
+            <div class="flex items-center justify-between px-1 gap-3 flex-wrap">
+              <div class="flex items-center gap-2">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Filter Lists (Auto-Updates Every 6h)</h2>
+                <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 tabular-nums">
+                  {metrics.blocklist_rules.toLocaleString()} active rules
+                </span>
+              </div>
+              <div class="flex items-center gap-2">
                 {#if filterRefreshNotice}
                   <span class="text-[11px] font-mono text-emerald-400">{filterRefreshNotice}</span>
                 {/if}
                 <button
+                  onclick={handleResetDefaultLists}
+                  disabled={isMutatingFilterList || isRefreshingFilters}
+                  class="px-2.5 py-1 rounded-md bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-50 border border-white/[0.07] text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                >
+                  Reset Defaults
+                </button>
+                <button
                   onclick={handleRefreshFilters}
-                  disabled={isRefreshingFilters}
+                  disabled={isRefreshingFilters || isMutatingFilterList}
                   class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] disabled:opacity-50 border border-white/[0.07] text-[11px] text-zinc-300 transition-colors"
                 >
-                  <RefreshCw class="w-3 h-3 {isRefreshingFilters ? 'animate-spin' : ''}" />
-                  {isRefreshingFilters ? "Syncing..." : "Sync Community Lists"}
+                  <RefreshCw class="w-3 h-3 {isRefreshingFilters || isMutatingFilterList ? 'animate-spin' : ''}" />
+                  {isRefreshingFilters || isMutatingFilterList ? "Syncing..." : "Sync All"}
                 </button>
               </div>
             </div>
+
+            <div class="bg-[#0b0f14] border border-white/[0.07] rounded-xl overflow-hidden divide-y divide-white/[0.06]">
+              {#if filterLists.length === 0}
+                <div class="p-5 text-xs text-zinc-500 flex items-center justify-between">
+                  <span>All external filter lists removed (only built-in rules active).</span>
+                  <button
+                    onclick={handleResetDefaultLists}
+                    class="text-emerald-400 hover:text-emerald-300 font-medium"
+                  >
+                    Restore Defaults
+                  </button>
+                </div>
+              {:else}
+                {#each filterLists as fl (fl.id)}
+                  <div class="px-5 py-3.5 flex items-center justify-between gap-4">
+                    <div class="min-w-0 space-y-1">
+                      <div class="flex items-center gap-2 flex-wrap">
+                        <span class="text-sm font-medium text-zinc-100">{fl.name}</span>
+                        <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.04] text-zinc-400 border border-white/[0.06]">
+                          {fl.category}
+                        </span>
+                        {#if fl.enabled && fl.rule_count > 0}
+                          <span class="text-[10px] font-mono text-emerald-400/90 tabular-nums">
+                            {fl.rule_count.toLocaleString()} rules
+                          </span>
+                        {:else if fl.last_error}
+                          <span class="text-[10px] font-mono text-rose-400">
+                            {fl.last_error}
+                          </span>
+                        {/if}
+                      </div>
+                      <div class="flex items-center gap-2 text-[11px] font-mono text-zinc-500">
+                        <span class="truncate max-w-[360px]">{fl.url}</span>
+                        {#if fl.last_updated > 0}
+                          <span class="shrink-0">· Updated {new Date(fl.last_updated * 1000).toLocaleTimeString()}</span>
+                        {/if}
+                      </div>
+                    </div>
+
+                    <div class="flex items-center gap-2.5 shrink-0">
+                      <button
+                        aria-label={`Toggle ${fl.name}`}
+                        disabled={isMutatingFilterList}
+                        onclick={() => handleToggleFilterList(fl.id, fl.enabled)}
+                        class="w-10 h-5 rounded-full transition-colors relative shrink-0 disabled:opacity-50 {fl.enabled ? 'bg-emerald-500' : 'bg-zinc-700'}"
+                      >
+                        <span class="absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform {fl.enabled ? 'translate-x-5' : ''}"></span>
+                      </button>
+                      <button
+                        onclick={() => handleRemoveFilterList(fl.id)}
+                        disabled={isMutatingFilterList}
+                        title={`Delete ${fl.name}`}
+                        aria-label={`Delete ${fl.name}`}
+                        class="p-1.5 rounded-md bg-white/[0.03] hover:bg-rose-500/15 border border-white/[0.06] hover:border-rose-500/30 text-zinc-500 hover:text-rose-300 disabled:opacity-50 transition-colors"
+                      >
+                        <Trash2 class="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+
+              <!-- Add Custom Filter List URL -->
+              <div class="p-4 bg-[#080b0f]/70 space-y-2.5">
+                <div class="text-[11px] font-medium text-zinc-400">
+                  Add Custom Filter List (supports AdGuard/ABP <code class="text-zinc-300">||domain^</code>, hosts, wildcard, or plain domains)
+                </div>
+                <div class="flex gap-2">
+                  <input
+                    type="text"
+                    bind:value={newFilterName}
+                    placeholder="List name (e.g. EasyPrivacy)"
+                    aria-label="Custom filter list name"
+                    class="w-44 bg-[#050709] border border-white/[0.08] rounded-lg px-3 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 select-text"
+                  />
+                  <input
+                    type="text"
+                    bind:value={newFilterUrl}
+                    onkeydown={(e) => e.key === "Enter" && handleAddFilterList()}
+                    placeholder="https://example.com/blocklist.txt"
+                    aria-label="Custom filter list HTTPS URL"
+                    class="flex-1 bg-[#050709] border border-white/[0.08] rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500/60 select-text"
+                  />
+                  <button
+                    onclick={handleAddFilterList}
+                    disabled={isMutatingFilterList}
+                    class="px-3.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 border border-emerald-500/30 text-xs font-medium text-emerald-300 transition-colors shrink-0"
+                  >
+                    Add &amp; Sync
+                  </button>
+                </div>
+                {#if newFilterError}
+                  <p class="text-[11px] text-rose-400">{newFilterError}</p>
+                {/if}
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 6: Custom Domain Rules (RAM-Only Allowlist & Blocklist) -->
+          <div class="space-y-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-400 px-1">Custom Domain Rules (RAM Only)</h2>
             <div class="bg-[#0b0f14] border border-white/[0.07] rounded-xl p-5 space-y-3.5">
               <div class="flex items-center justify-between gap-4">
                 <p class="text-xs text-zinc-400 leading-relaxed">
