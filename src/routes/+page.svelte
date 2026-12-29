@@ -195,8 +195,25 @@
     update_available: boolean;
     release_url: string;
     release_name: string;
+    release_notes: string;
+    asset_name: string | null;
+    asset_url: string | null;
+    asset_size: number | null;
+    asset_sha256: string | null;
+    can_install_in_app: boolean;
   } | null>(null);
   let updateNotice = $state("");
+  let showUpdateModal = $state(false);
+  let isInstallingUpdate = $state(false);
+  let updateBannerDismissed = $state(false);
+  let updateError = $state("");
+  let updateProgress = $state<{
+    stage: string;
+    downloaded_bytes: number;
+    total_bytes: number;
+    percent: number;
+    message: string;
+  } | null>(null);
 
   // Live Feed Search, Quick Block/Allow, Profiles Countdown, Network Map & Worst Offenders
   let feedSearch = $state("");
@@ -451,22 +468,48 @@
     }
   }
 
-  async function handleCheckForUpdates() {
+  async function handleCheckForUpdates(silent = false) {
     if (isCheckingUpdates) return;
     isCheckingUpdates = true;
-    updateNotice = "";
+    if (!silent) updateNotice = "";
     try {
       const res = await invoke<NonNullable<typeof updateStatus>>("check_for_updates");
       updateStatus = res;
-      if (!res.update_available) {
+      if (res.update_available) {
+        updateBannerDismissed = false;
+        if (!silent) {
+          showUpdateModal = true;
+        }
+      } else if (!silent) {
         updateNotice = "Up to date";
         setTimeout(() => (updateNotice = ""), 3000);
       }
     } catch {
-      updateNotice = "Check failed";
-      setTimeout(() => (updateNotice = ""), 3000);
+      if (!silent) {
+        updateNotice = "Check failed";
+        setTimeout(() => (updateNotice = ""), 3000);
+      }
     } finally {
       isCheckingUpdates = false;
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (isInstallingUpdate) return;
+    isInstallingUpdate = true;
+    updateError = "";
+    updateProgress = {
+      stage: "downloading",
+      downloaded_bytes: 0,
+      total_bytes: updateStatus?.asset_size ?? 0,
+      percent: 0,
+      message: "Starting download from GitHub Releases…",
+    };
+    try {
+      await invoke("install_update");
+    } catch (e) {
+      updateError = String(e);
+      isInstallingUpdate = false;
     }
   }
 
@@ -811,14 +854,32 @@
       unlisten = fn;
     });
 
+    let unlistenUpdate: (() => void) | undefined;
+    listen<NonNullable<typeof updateProgress>>("update-progress", (event) => {
+      updateProgress = event.payload;
+      if (event.payload.stage === "error") {
+        updateError = event.payload.message;
+        isInstallingUpdate = false;
+      }
+    }).then((fn) => {
+      unlistenUpdate = fn;
+    });
+
+    // Silent background update check shortly after launch
+    const updateTimer = setTimeout(() => {
+      handleCheckForUpdates(true);
+    }, 3500);
+
     const interval = setInterval(fetchStatus, 1500);
     const clockTick = setInterval(() => {
       nowSec = Math.floor(Date.now() / 1000);
     }, 1000);
     return () => {
+      clearTimeout(updateTimer);
       clearInterval(interval);
       clearInterval(clockTick);
       if (unlisten) unlisten();
+      if (unlistenUpdate) unlistenUpdate();
     };
   });
 </script>
@@ -973,9 +1034,9 @@
         <span>v{status.app_version}</span>
         {#if updateStatus?.update_available}
           <button
-            onclick={handleOpenReleaseUrl}
+            onclick={() => (showUpdateModal = true)}
             class="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 transition-colors"
-            title={`Download ${updateStatus.release_name}`}
+            title={`Install ${updateStatus.release_name}`}
           >
             v{updateStatus.latest_version} ↑
           </button>
@@ -983,7 +1044,7 @@
           <span class="text-emerald-400/90">{updateNotice}</span>
         {:else}
           <button
-            onclick={handleCheckForUpdates}
+            onclick={() => handleCheckForUpdates(false)}
             disabled={isCheckingUpdates}
             class="text-zinc-500 hover:text-zinc-200 disabled:opacity-50 transition-colors"
           >
@@ -1055,6 +1116,33 @@
               Re-enable Shield
             </button>
           {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if updateStatus?.update_available && !updateBannerDismissed}
+      <div class="px-7 py-2 bg-emerald-950/55 border-b border-emerald-500/30 text-xs flex items-center justify-between gap-2 text-emerald-100 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <CheckCircle class="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>
+            <strong class="font-semibold">Update ready:</strong>
+            <span class="font-mono text-emerald-300">v{updateStatus.latest_version}</span>
+            is available (you are on <span class="font-mono">v{updateStatus.current_version}</span>).
+          </span>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            onclick={() => (updateBannerDismissed = true)}
+            class="text-emerald-300/80 hover:text-white text-[11px] px-1.5 py-0.5"
+          >
+            Later
+          </button>
+          <button
+            onclick={() => (showUpdateModal = true)}
+            class="px-3 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-[11px] transition-colors"
+          >
+            Update Now
+          </button>
         </div>
       </div>
     {/if}
@@ -2540,4 +2628,112 @@
       {/if}
     </main>
   </div>
+
+  {#if showUpdateModal && updateStatus}
+    <div class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+      <div class="w-full max-w-lg rounded-2xl bg-[#0b1016] border border-white/[0.1] shadow-2xl overflow-hidden">
+        <div class="px-6 py-4 border-b border-white/[0.07] flex items-center justify-between">
+          <div>
+            <h3 class="text-base font-semibold text-zinc-100">
+              Software Update Available
+            </h3>
+            <p class="text-xs font-mono text-zinc-400 mt-0.5">
+              v{updateStatus.current_version} → <span class="text-emerald-400 font-semibold">v{updateStatus.latest_version}</span>
+            </p>
+          </div>
+          {#if !isInstallingUpdate}
+            <button
+              onclick={() => (showUpdateModal = false)}
+              class="text-zinc-400 hover:text-zinc-100 text-xs px-2 py-1 rounded-md hover:bg-white/[0.06]"
+            >
+              Close
+            </button>
+          {/if}
+        </div>
+
+        <div class="px-6 py-5 space-y-4">
+          {#if updateStatus.asset_name}
+            <div class="rounded-xl bg-white/[0.03] border border-white/[0.07] px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+              <div class="min-w-0">
+                <div class="font-mono text-zinc-200 truncate">{updateStatus.asset_name}</div>
+                <div class="text-[11px] text-zinc-500 mt-0.5">
+                  {#if updateStatus.asset_size}
+                    {(updateStatus.asset_size / 1_048_576).toFixed(1)} MB
+                  {/if}
+                  {#if updateStatus.asset_sha256}
+                    · SHA-256 verified
+                  {/if}
+                </div>
+              </div>
+              <span class="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[10px] shrink-0">
+                GitHub Release
+              </span>
+            </div>
+          {/if}
+
+          {#if updateStatus.release_notes}
+            <div class="max-h-44 overflow-y-auto rounded-xl bg-[#050709] border border-white/[0.06] p-3.5 text-xs text-zinc-300 whitespace-pre-wrap leading-relaxed font-sans">
+              {updateStatus.release_notes}
+            </div>
+          {/if}
+
+          {#if updateProgress}
+            <div class="space-y-2">
+              <div class="flex items-center justify-between text-xs">
+                <span class="text-zinc-300">{updateProgress.message}</span>
+                <span class="font-mono text-emerald-400">{updateProgress.percent}%</span>
+              </div>
+              <div class="h-2 rounded-full bg-white/[0.07] overflow-hidden">
+                <div
+                  class="h-full bg-emerald-400 transition-all duration-150"
+                  style={`width: ${updateProgress.percent}%`}
+                ></div>
+              </div>
+            </div>
+          {/if}
+
+          {#if updateError}
+            <div class="rounded-lg bg-rose-950/60 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
+              {updateError}
+            </div>
+          {/if}
+        </div>
+
+        <div class="px-6 py-3.5 bg-white/[0.02] border-t border-white/[0.07] flex items-center justify-between gap-3">
+          <button
+            onclick={handleOpenReleaseUrl}
+            class="text-xs text-zinc-400 hover:text-zinc-200 transition-colors"
+          >
+            View on GitHub ↗
+          </button>
+          <div class="flex items-center gap-2">
+            {#if !isInstallingUpdate}
+              <button
+                onclick={() => (showUpdateModal = false)}
+                class="px-3.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-xs font-medium text-zinc-300 transition-colors"
+              >
+                Later
+              </button>
+            {/if}
+            {#if updateStatus.can_install_in_app}
+              <button
+                onclick={handleInstallUpdate}
+                disabled={isInstallingUpdate}
+                class="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-zinc-950 font-semibold text-xs transition-colors"
+              >
+                {isInstallingUpdate ? "Updating…" : "Install & Restart"}
+              </button>
+            {:else}
+              <button
+                onclick={handleOpenReleaseUrl}
+                class="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs transition-colors"
+              >
+                Download Installer
+              </button>
+            {/if}
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>

@@ -420,6 +420,140 @@ async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
 }
 
 #[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let info = updater::check_github_updates().await?;
+    if !info.update_available {
+        return Err(format!(
+            "Already on the latest version (v{}).",
+            info.current_version
+        ));
+    }
+    let asset_url = info
+        .asset_url
+        .ok_or_else(|| "No compatible installer found for this platform.".to_string())?;
+    let asset_name = info
+        .asset_name
+        .ok_or_else(|| "Missing installer filename.".to_string())?;
+
+    let emit_app = app.clone();
+    let (installer_path, sha256) = updater::download_and_verify_asset(
+        &asset_url,
+        &asset_name,
+        info.asset_size,
+        info.asset_sha256.as_deref(),
+        move |progress| {
+            let _ = emit_app.emit("update-progress", &progress);
+        },
+    )
+    .await
+    .map_err(|e| {
+        let _ = app.emit(
+            "update-progress",
+            &updater::UpdateProgress {
+                stage: "error".into(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                percent: 0,
+                message: e.clone(),
+            },
+        );
+        e
+    })?;
+
+    state
+        .log_event(
+            "APP_UPDATE",
+            &format!("Verified update v{} ({})", info.latest_version, asset_name),
+            &format!("SHA-256: {}…", &sha256[..16.min(sha256.len())]),
+            "github.com",
+        )
+        .await;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.emit(
+            "update-progress",
+            &updater::UpdateProgress {
+                stage: "installing".into(),
+                downloaded_bytes: info.asset_size.unwrap_or(0),
+                total_bytes: info.asset_size.unwrap_or(0),
+                percent: 100,
+                message: "Mounting & verifying macOS app bundle…".into(),
+            },
+        );
+
+        let dmg_for_mount = installer_path.clone();
+        let (mount_point, app_in_dmg) =
+            tokio::task::spawn_blocking(move || updater::mount_and_verify_macos_dmg(&dmg_for_mount))
+                .await
+                .map_err(|e| format!("Mount task failed: {}", e))??;
+
+        let target_app = updater::current_macos_app_bundle_path();
+
+        // Cleanly disable OS system proxy before swapping & exiting so internet never drops
+        let _ = tokio::task::spawn_blocking(disable_system_proxy).await;
+
+        let _ = app.emit(
+            "update-progress",
+            &updater::UpdateProgress {
+                stage: "restarting".into(),
+                downloaded_bytes: info.asset_size.unwrap_or(0),
+                total_bytes: info.asset_size.unwrap_or(0),
+                percent: 100,
+                message: format!(
+                    "Installing v{} & restarting Ephemeral Privacy…",
+                    info.latest_version
+                ),
+            },
+        );
+
+        if let Err(e) = updater::spawn_macos_swap_and_relaunch(
+            &mount_point,
+            &app_in_dmg,
+            &target_app,
+            &installer_path,
+        ) {
+            updater::detach_macos_dmg(&mount_point);
+            return Err(e);
+        }
+
+        let exit_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            exit_app.exit(0);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            std::process::exit(0);
+        });
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tokio::task::spawn_blocking(disable_system_proxy).await;
+        let _ = app.emit(
+            "update-progress",
+            &updater::UpdateProgress {
+                stage: "restarting".into(),
+                downloaded_bytes: info.asset_size.unwrap_or(0),
+                total_bytes: info.asset_size.unwrap_or(0),
+                percent: 100,
+                message: "Launching installer…".into(),
+            },
+        );
+        updater::launch_platform_installer(&installer_path)?;
+        let exit_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            exit_app.exit(0);
+        });
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn enable_vpn_proxy_override(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -772,6 +906,7 @@ pub fn run() {
             set_dns_upstream,
             set_upstream_proxy,
             check_for_updates,
+            install_update,
             trigger_manual_chaff_burst,
             trigger_panic,
             sanitize_url_input,

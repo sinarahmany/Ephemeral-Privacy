@@ -37,6 +37,7 @@ odoh-rs = "1.0.5"
 bytes = "1"
 rustls = "0.23"
 rustls-platform-verifier = "0.7"
+sha2 = "0.10"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
