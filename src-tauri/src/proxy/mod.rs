@@ -473,6 +473,42 @@ async fn handle_client(
 
     let request_head = String::from_utf8_lossy(&initial_buf[..n]);
 
+    // 1.5. LOCAL PAC AUTO-CONFIG ENDPOINT (http://127.0.0.1:1080/proxy.pac)
+    // Used for fail-open VPN / browser proxy configuration: routes traffic through :1080 while
+    // Ephemeral Privacy is running and automatically falls back to DIRECT when the app is closed.
+    if request_head.starts_with("GET /proxy.pac")
+        || request_head.starts_with("HEAD /proxy.pac")
+        || request_head.starts_with("GET http://127.0.0.1:1080/proxy.pac")
+        || request_head.starts_with("GET http://localhost:1080/proxy.pac")
+    {
+        const PAC_BODY: &str = concat!(
+            "function FindProxyForURL(url, host) {\n",
+            "  if (isPlainHostName(host) ||\n",
+            "      host === \"localhost\" ||\n",
+            "      host === \"127.0.0.1\" ||\n",
+            "      host === \"::1\" ||\n",
+            "      shExpMatch(host, \"*.local\") ||\n",
+            "      shExpMatch(host, \"10.*\") ||\n",
+            "      shExpMatch(host, \"192.168.*\") ||\n",
+            "      shExpMatch(host, \"169.254.*\") ||\n",
+            "      /^172\\.(1[6-9]|2\\d|3[01])\\./.test(host)) {\n",
+            "    return \"DIRECT\";\n",
+            "  }\n",
+            "  return \"PROXY 127.0.0.1:1080; DIRECT\";\n",
+            "}\n"
+        );
+        let is_head = request_head.starts_with("HEAD ");
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            PAC_BODY.len()
+        );
+        client_stream.write_all(header.as_bytes()).await?;
+        if !is_head {
+            client_stream.write_all(PAC_BODY.as_bytes()).await?;
+        }
+        return Ok(());
+    }
+
     // 2. HTTP CONNECT (HTTPS Tunneling)
     if request_head.starts_with("CONNECT ") {
         let first_line = request_head.lines().next().unwrap_or("");

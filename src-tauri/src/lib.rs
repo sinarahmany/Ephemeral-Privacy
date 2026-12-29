@@ -19,7 +19,8 @@ use crate::privacy::{
     PrivacyAuditReport, RedactionResult,
 };
 use crate::proxy::sys_proxy::{
-    disable_system_proxy, enable_system_proxy, is_system_proxy_active,
+    detect_macos_vpn_override, disable_system_proxy, enable_macos_vpn_proxy_override,
+    enable_system_proxy, is_system_proxy_active,
 };
 use crate::proxy::ProxyServer;
 use crate::state::{AppState, ChaffIntensity, DomainBlockStat, PrivacyEvent, PrivacyMetrics};
@@ -55,6 +56,7 @@ pub struct AppConfigStatus {
     pub chaff_intensity: String,
     pub upstream_resolver: String,
     pub os_proxy_active: bool,
+    pub vpn_override_interface: Option<String>,
     pub app_version: String,
     pub active_profile: String,
     pub profile_revert_at: u64,
@@ -72,11 +74,18 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
     let custom_doh_url = state.custom_doh_url.read().await.clone();
     let upstream_proxy_addr = state.upstream_proxy_addr.read().await.clone();
     let active_profile = state.active_profile.read().await.clone();
-    let (os_proxy_active, autostart_enabled) = tokio::task::spawn_blocking(|| {
-        (is_system_proxy_active(1080), autostart::is_autostart_enabled())
-    })
-    .await
-    .unwrap_or((false, false));
+    let (os_proxy_active, vpn_override_interface, autostart_enabled) =
+        tokio::task::spawn_blocking(|| {
+            let active = is_system_proxy_active(1080);
+            let vpn_iface = if active {
+                None
+            } else {
+                detect_macos_vpn_override().map(|(iface, _)| iface)
+            };
+            (active, vpn_iface, autostart::is_autostart_enabled())
+        })
+        .await
+        .unwrap_or((false, None, false));
 
     Ok(AppConfigStatus {
         proxy_enabled: state.proxy_enabled.load(Ordering::Relaxed),
@@ -99,6 +108,7 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
         chaff_intensity: intensity_str.to_string(),
         upstream_resolver: resolver_str,
         os_proxy_active,
+        vpn_override_interface,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         active_profile,
         profile_revert_at: state.profile_revert_at.load(Ordering::Relaxed),
@@ -407,6 +417,26 @@ async fn set_upstream_proxy(
 #[tauri::command]
 async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
     updater::check_github_updates().await
+}
+
+#[tauri::command]
+async fn enable_vpn_proxy_override(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let iface = tokio::task::spawn_blocking(|| enable_macos_vpn_proxy_override(1080))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))??;
+    state
+        .log_event(
+            "VPN_PROXY_ATTACHED",
+            &format!("Attached fail-open PAC proxy to VPN ({})", iface),
+            "Traffic now flows Browser -> Ephemeral Privacy (:1080 ad/tracker sinkhole) -> VPN tunnel, with automatic DIRECT fallback on exit.",
+            "127.0.0.1",
+        )
+        .await;
+    let _ = app.emit("privacy-state-changed", ());
+    Ok(iface)
 }
 
 #[tauri::command]
@@ -737,6 +767,7 @@ pub fn run() {
             apply_privacy_profile,
             toggle_feature,
             reassert_system_proxy,
+            enable_vpn_proxy_override,
             set_chaff_intensity,
             set_dns_upstream,
             set_upstream_proxy,

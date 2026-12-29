@@ -60,6 +60,7 @@
     chaff_intensity: "Smokescreen",
     upstream_resolver: "ODoH Relay + Rotated DoH",
     os_proxy_active: true,
+    vpn_override_interface: null as string | null,
     app_version: "0.2.0",
     active_profile: "everyday",
     profile_revert_at: 0,
@@ -538,12 +539,43 @@
     }
   }
 
+  let enablingVpnProxy = $state(false);
+  let pacCopied = $state(false);
+  let vpnProxyError = $state("");
+
   async function handleReassertProxy() {
+    vpnProxyError = "";
     try {
       await invoke("reassert_system_proxy");
       await fetchStatus();
     } catch (e) {
       console.error("Failed to re-assert system proxy:", e);
+    }
+  }
+
+  async function handleEnableVpnProxy() {
+    enablingVpnProxy = true;
+    vpnProxyError = "";
+    try {
+      const iface = await invoke<string>("enable_vpn_proxy_override");
+      panicMessage = `Attached fail-open privacy shield to VPN tunnel (${iface}).`;
+      await fetchStatus();
+    } catch (e) {
+      vpnProxyError = String(e);
+    } finally {
+      enablingVpnProxy = false;
+    }
+  }
+
+  async function handleCopyPacUrl() {
+    try {
+      await navigator.clipboard.writeText("http://127.0.0.1:1080/proxy.pac");
+      pacCopied = true;
+      setTimeout(() => {
+        pacCopied = false;
+      }, 2500);
+    } catch (e) {
+      console.error("Failed to copy PAC URL:", e);
     }
   }
 
@@ -985,17 +1017,45 @@
     {/if}
 
     {#if !status.os_proxy_active}
-      <div class="px-7 py-2.5 bg-amber-950/60 border-b border-amber-500/35 text-xs flex items-center justify-between text-amber-100 shrink-0">
-        <div class="flex items-center gap-2">
+      <div class="px-7 py-2.5 bg-amber-950/60 border-b border-amber-500/35 text-xs flex flex-wrap items-center justify-between gap-2 text-amber-100 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
           <AlertTriangle class="w-4 h-4 text-amber-400 shrink-0" />
-          <span>Your Mac is currently bypassing the privacy shield (direct connection active).</span>
+          {#if status.vpn_override_interface}
+            <span>
+              VPN tunnel (<span class="font-mono text-amber-300">{status.vpn_override_interface}</span>) is overriding macOS's system proxy — attach the fail-open PAC proxy to keep ad blocking active over your VPN.
+              {#if vpnProxyError}
+                <span class="text-rose-300 ml-1">({vpnProxyError})</span>
+              {/if}
+            </span>
+          {:else}
+            <span>Your Mac is currently bypassing the privacy shield (direct connection active).</span>
+          {/if}
         </div>
-        <button
-          onclick={handleReassertProxy}
-          class="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-[11px] transition-colors"
-        >
-          Re-enable Shield
-        </button>
+        <div class="flex items-center gap-2 shrink-0">
+          {#if status.vpn_override_interface}
+            <button
+              onclick={handleCopyPacUrl}
+              class="px-2.5 py-1 rounded-md bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/35 text-amber-200 font-medium text-[11px] transition-colors"
+              title="Paste http://127.0.0.1:1080/proxy.pac into Firefox/Zen Automatic Proxy Configuration URL for password-free VPN support"
+            >
+              {pacCopied ? "Copied PAC URL" : "Copy PAC URL"}
+            </button>
+            <button
+              onclick={handleEnableVpnProxy}
+              disabled={enablingVpnProxy}
+              class="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-zinc-950 font-semibold text-[11px] transition-colors"
+            >
+              {enablingVpnProxy ? "Attaching…" : "Enable Over VPN"}
+            </button>
+          {:else}
+            <button
+              onclick={handleReassertProxy}
+              class="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-[11px] transition-colors"
+            >
+              Re-enable Shield
+            </button>
+          {/if}
+        </div>
       </div>
     {/if}
 

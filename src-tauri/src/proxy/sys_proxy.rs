@@ -326,7 +326,10 @@ pub fn is_system_proxy_active(port: u16) -> bool {
             let has_https = text.contains("HTTPSEnable : 1")
                 && text.contains("HTTPSProxy : 127.0.0.1")
                 && text.contains(&format!("HTTPSPort {}", port_line));
-            return has_http || has_https;
+            let pac_url = format!("http://127.0.0.1:{}/proxy.pac", port);
+            let has_pac = text.contains("ProxyAutoConfigEnable : 1")
+                && text.contains(&pac_url);
+            return has_http || has_https || has_pac;
         }
         return false;
     }
@@ -335,6 +338,93 @@ pub fn is_system_proxy_active(port: u16) -> bool {
     Sysproxy::get_system_proxy()
         .map(|p| p.enable && p.port == port && (p.host == "127.0.0.1" || p.host == "localhost"))
         .unwrap_or(false)
+}
+
+/// Detects when macOS's active `PrimaryInterface` is a dynamic VPN tunnel (e.g. `utun22` from
+/// Surfshark, ProtonVPN, WireGuard, Mullvad) and returns `(PrimaryInterface, PrimaryServiceUUID)`.
+pub fn detect_macos_vpn_override() -> Option<(String, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = macos_scutil_run("show State:/Network/Global/IPv4\n")?;
+        let mut iface: Option<String> = None;
+        let mut service: Option<String> = None;
+        for line in out.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("PrimaryInterface :") {
+                iface = Some(v.trim().to_string());
+            } else if let Some(v) = t.strip_prefix("PrimaryService :") {
+                service = Some(v.trim().to_string());
+            }
+        }
+        let iface = iface?;
+        let service = service?;
+        let lower = iface.to_ascii_lowercase();
+        if lower.starts_with("utun") || lower.starts_with("ppp") || lower.starts_with("ipsec") {
+            return Some((iface, service));
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Attaches the fail-open PAC proxy (`http://127.0.0.1:<port>/proxy.pac`) directly to the active
+/// dynamic VPN `State:/Network/Service/<UUID>/Proxies` dictionary on macOS using a native macOS
+/// administrator prompt (`osascript`). Because PAC falls back to `DIRECT` when Ephemeral Privacy
+/// is closed, quitting the app never breaks VPN connectivity and requires no exit prompt.
+pub fn enable_macos_vpn_proxy_override(port: u16) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (iface, service_uuid) = detect_macos_vpn_override()
+            .ok_or_else(|| "No active VPN tunnel (utun) detected.".to_string())?;
+
+        if service_uuid.is_empty()
+            || !service_uuid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err("Invalid VPN service UUID from macOS SystemConfiguration.".to_string());
+        }
+
+        let pac_url = format!("http://127.0.0.1:{}/proxy.pac", port);
+        // Safe shell script: only validated UUID + numeric port are interpolated.
+        let shell_cmd = format!(
+            "/usr/sbin/scutil <<'EOF'\nopen\nd.init\nd.add FTPPassive # 1\nd.add ProxyAutoConfigEnable # 1\nd.add ProxyAutoConfigURLString {}\nset State:/Network/Service/{}/Proxies\nquit\nEOF",
+            pac_url, service_uuid
+        );
+        let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let apple_script = format!(
+            "do shell script \"{}\" with administrator privileges",
+            escaped
+        );
+
+        let output = std::process::Command::new("osascript")
+            .args(["-e", &apple_script])
+            .output()
+            .map_err(|e| format!("Failed to invoke macOS authorization prompt: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Authorization cancelled or failed.".to_string()
+            } else {
+                stderr
+            });
+        }
+
+        if is_system_proxy_active(port) {
+            Ok(iface)
+        } else {
+            Err("VPN service did not accept the PAC proxy update; try setting the PAC URL in your browser.".to_string())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = port;
+        Err("VPN proxy override is only needed on macOS.".to_string())
+    }
 }
 
 pub fn disable_system_proxy() -> Result<(), String> {
