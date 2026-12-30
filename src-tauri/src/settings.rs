@@ -20,6 +20,8 @@ pub struct PersistedSettings {
     pub ja3_shuffle: bool,
     pub hardware_sentinel_enabled: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub hide_dock_when_closed: bool,
     pub chaff_intensity: String,
     pub dns_upstream_mode: String,
     pub custom_doh_url: String,
@@ -29,6 +31,10 @@ pub struct PersistedSettings {
     pub custom_blocklist_domains: Vec<String>,
     #[serde(default)]
     pub filter_lists: Option<Vec<sinkhole::FilterListSource>>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn settings_file_path(app: &AppHandle) -> Option<PathBuf> {
@@ -78,6 +84,9 @@ pub async fn load_persisted_settings(
     state
         .minimize_to_tray
         .store(cfg.minimize_to_tray, Ordering::Relaxed);
+    state
+        .hide_dock_when_closed
+        .store(cfg.hide_dock_when_closed, Ordering::Relaxed);
 
     let intensity = match cfg.chaff_intensity.to_ascii_lowercase().as_str() {
         "ghost" => ChaffIntensity::Ghost,
@@ -146,6 +155,7 @@ pub async fn persist_if_enabled(app: &AppHandle, state: &AppState) -> Result<(),
         ja3_shuffle: state.ja3_shuffle.load(Ordering::Relaxed),
         hardware_sentinel_enabled: state.hardware_sentinel_enabled.load(Ordering::Relaxed),
         minimize_to_tray: state.minimize_to_tray.load(Ordering::Relaxed),
+        hide_dock_when_closed: state.hide_dock_when_closed.load(Ordering::Relaxed),
         chaff_intensity: intensity,
         dns_upstream_mode: state.dns_upstream_mode.read().await.clone(),
         custom_doh_url: state.custom_doh_url.read().await.clone(),

@@ -52,9 +52,35 @@ impl TrayController {
     }
 }
 
-fn show_main_window(app: &AppHandle<Wry>) {
+pub fn show_main_window(app: &AppHandle<Wry>) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    }
+
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+
+    // Window was destroyed on hide to free WebKit/WKWebView RAM — recreate it cleanly on demand.
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Ephemeral Privacy Suite")
+    .inner_size(1080.0, 720.0)
+    .min_inner_size(800.0, 550.0)
+    .resizable(true)
+    .center()
+    .decorations(true)
+    .transparent(false)
+    .devtools(false);
+
+    if let Ok(window) = builder.build() {
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -256,6 +282,7 @@ pub fn setup_tray(
                 }
                 "quit_app" => {
                     println!("[SHUTDOWN] Tray quit requested, restoring direct OS network...");
+                    state.app_quitting.store(true, Ordering::Relaxed);
                     let app_handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = tokio::task::spawn_blocking(disable_system_proxy).await;

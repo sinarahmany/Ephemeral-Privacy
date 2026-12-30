@@ -367,6 +367,63 @@ async fn connect_with_doh(
 
 /// Inspects initial tunnel traffic without deadlocking server-speaks-first protocols (SMTP/SSH/IMAP)
 /// and buffers split TLS ClientHello records cleanly before applying SNI blinding.
+/// Returns true for auth/SSO/CAPTCHA/banking/Xbox Remote Play hosts where TLS ClientHello
+/// record splitting can trigger WAF bot-challenges, handshake resets, or login loops.
+/// Traffic to these hosts still uses encrypted DoH/ODoH and ad/tracker blocking.
+fn should_bypass_sni_fragmentation(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+
+    const AUTH_PREFIXES: &[&str] = &[
+        "login.",
+        "auth.",
+        "sso.",
+        "oauth.",
+        "signin.",
+        "accounts.",
+        "account.",
+        "identity.",
+        "appleid.",
+        "idmsa.",
+        "id.",
+        "xsts.",
+    ];
+    if AUTH_PREFIXES.iter().any(|p| clean.starts_with(p)) {
+        return true;
+    }
+
+    const COMPAT_DOMAINS: &[&str] = &[
+        "microsoftonline.com",
+        "login.live.com",
+        "account.live.com",
+        "xboxlive.com",
+        "xbox.com",
+        "xboxservices.com",
+        "gamepass.com",
+        "xcloud.microsoft.com",
+        "msauth.net",
+        "msftauth.net",
+        "playfabapi.com",
+        "playstation.com",
+        "playstation.net",
+        "nintendo.net",
+        "challenges.cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "auth0.com",
+        "okta.com",
+        "clerk.com",
+        "workos.com",
+        "stripe.com",
+        "paypal.com",
+    ];
+    COMPAT_DOMAINS
+        .iter()
+        .any(|&d| clean == d || clean.ends_with(&format!(".{}", d)))
+}
+
 async fn forward_tls_initial_flight(
     client_stream: &mut TcpStream,
     target_stream: &mut TcpStream,
@@ -398,7 +455,8 @@ async fn forward_tls_initial_flight(
         }
     }
 
-    let use_sni_frag = state.sni_fragmentation.load(Ordering::Relaxed);
+    let use_sni_frag =
+        state.sni_fragmentation.load(Ordering::Relaxed) && !should_bypass_sni_fragmentation(host);
 
     if use_sni_frag && client_buf.len() >= 5 && client_buf[0] == 0x16 {
         // Buffer remainder of split TLS ClientHello record up to 16 KB (within 60ms)

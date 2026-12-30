@@ -610,6 +610,44 @@ fn match_dynamic_domain(clean: &str) -> Option<String> {
     None
 }
 
+/// Core authentication, CAPTCHA, SSO, and Xbox Remote Play domains that must never be
+/// sinkholed by community DNS blocklists so logins and console streaming keep working.
+static COMPATIBILITY_SAFE_DOMAINS: &[&str] = &[
+    "login.live.com",
+    "login.microsoftonline.com",
+    "account.microsoft.com",
+    "account.live.com",
+    "auth.xboxlive.com",
+    "user.auth.xboxlive.com",
+    "device.auth.xboxlive.com",
+    "xsts.auth.xboxlive.com",
+    "xboxlive.com",
+    "xbox.com",
+    "xboxservices.com",
+    "gamepass.com",
+    "xcloud.microsoft.com",
+    "msauth.net",
+    "msftauth.net",
+    "playfabapi.com",
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "newassets.hcaptcha.com",
+    "recaptcha.net",
+    "accounts.google.com",
+    "appleid.apple.com",
+    "idmsa.apple.com",
+    "auth0.com",
+    "okta.com",
+    "clerk.com",
+    "workos.com",
+];
+
+fn is_compat_safe(clean: &str) -> bool {
+    COMPATIBILITY_SAFE_DOMAINS
+        .iter()
+        .any(|&d| clean == d || clean.ends_with(&format!(".{}", d)))
+}
+
 /// Checks whether a domain belongs to a known ad, tracker, or first-party CNAME cloak.
 pub fn is_tracker(domain: &str) -> Option<&'static str> {
     let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -619,6 +657,9 @@ pub fn is_tracker(domain: &str) -> Option<&'static str> {
 
     if match_custom_blocklist(&clean).is_some() {
         return Some("custom-blocklist");
+    }
+    if is_compat_safe(&clean) {
+        return None;
     }
     if let Some(pat) = match_static_ac(&AC, TRACKER_PATTERNS, &clean) {
         return Some(pat);
@@ -644,6 +685,9 @@ pub fn match_tracker(domain: &str) -> Option<String> {
 
     if let Some(custom) = match_custom_blocklist(&clean) {
         return Some(custom);
+    }
+    if is_compat_safe(&clean) {
+        return None;
     }
     if let Some(pat) = match_static_ac(&AC, TRACKER_PATTERNS, &clean) {
         return Some(pat.to_string());
@@ -1011,5 +1055,10 @@ mod tests {
         assert!(is_tracker("wikipedia.org").is_none());
         assert!(is_tracker("github.com").is_none());
         assert!(is_tracker("rust-lang.org").is_none());
+        // Auth, CAPTCHA, and Xbox Remote Play must never be sinkholed
+        assert!(is_tracker("login.live.com").is_none());
+        assert!(is_tracker("xsts.auth.xboxlive.com").is_none());
+        assert!(is_tracker("challenges.cloudflare.com").is_none());
+        assert!(is_tracker("accounts.google.com").is_none());
     }
 }

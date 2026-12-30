@@ -51,6 +51,7 @@
     ja3_shuffle: true,
     hardware_sentinel_enabled: true,
     minimize_to_tray: true,
+    hide_dock_when_closed: true,
     autostart_enabled: false,
     remember_settings: false,
     dns_upstream_mode: "auto",
@@ -1896,7 +1897,7 @@
                 <div class="space-y-1 min-w-0">
                   <div class="text-sm font-medium text-zinc-100">Run Quietly in Menu Bar When Window Closes</div>
                   <p class="text-xs text-zinc-400 leading-relaxed">
-                    Clicking close keeps shields running in your macOS Menu Bar. Choose <strong>Quit Ephemeral Privacy</strong> from the Menu Bar or press <kbd class="px-1 py-0.5 rounded bg-white/[0.06] text-zinc-300 font-mono text-[11px]">Cmd+Q</kbd> to exit completely.
+                    Closing the window unloads the UI (freeing WebKit RAM) while keeping shields running in your macOS Menu Bar. Choose <strong>Quit Ephemeral Privacy</strong> from the Menu Bar or press <kbd class="px-1 py-0.5 rounded bg-white/[0.06] text-zinc-300 font-mono text-[11px]">Cmd+Q</kbd> to exit completely.
                   </p>
                 </div>
                 <button
@@ -1907,6 +1908,24 @@
                   <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.minimize_to_tray ? 'translate-x-5' : ''}"></span>
                 </button>
               </div>
+
+              {#if status.minimize_to_tray}
+                <div class="px-5 py-4 flex items-center justify-between gap-6">
+                  <div class="space-y-1 min-w-0">
+                    <div class="text-sm font-medium text-zinc-100">Hide Dock Icon When Closed (Menu Bar Only)</div>
+                    <p class="text-xs text-zinc-400 leading-relaxed">
+                      Removes Ephemeral Privacy from the macOS Dock while the dashboard is closed so it only lives in your top menu bar. Clicking the menu bar icon restores the window and Dock icon.
+                    </p>
+                  </div>
+                  <button
+                    aria-label="Toggle Hide Dock Icon When Closed"
+                    onclick={() => handleToggle("hide_dock_when_closed", status.hide_dock_when_closed)}
+                    class="w-11 h-6 rounded-full transition-colors relative shrink-0 {status.hide_dock_when_closed ? 'bg-emerald-500' : 'bg-zinc-700'}"
+                  >
+                    <span class="absolute top-1 left-1 w-4 h-4 rounded-full bg-white transition-transform {status.hide_dock_when_closed ? 'translate-x-5' : ''}"></span>
+                  </button>
+                </div>
+              {/if}
 
               <div class="px-5 py-4 flex items-center justify-between gap-6">
                 <div class="space-y-1 min-w-0">

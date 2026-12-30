@@ -47,6 +47,7 @@ pub struct AppConfigStatus {
     pub ja3_shuffle: bool,
     pub hardware_sentinel_enabled: bool,
     pub minimize_to_tray: bool,
+    pub hide_dock_when_closed: bool,
     pub autostart_enabled: bool,
     pub remember_settings: bool,
     pub dns_upstream_mode: String,
@@ -99,6 +100,7 @@ async fn get_privacy_status(state: State<'_, Arc<AppState>>) -> Result<AppConfig
         ja3_shuffle: state.ja3_shuffle.load(Ordering::Relaxed),
         hardware_sentinel_enabled: state.hardware_sentinel_enabled.load(Ordering::Relaxed),
         minimize_to_tray: state.minimize_to_tray.load(Ordering::Relaxed),
+        hide_dock_when_closed: state.hide_dock_when_closed.load(Ordering::Relaxed),
         autostart_enabled,
         remember_settings: state.remember_settings.load(Ordering::Relaxed),
         dns_upstream_mode,
@@ -276,6 +278,7 @@ async fn toggle_feature(
             .hardware_sentinel_enabled
             .store(enabled, Ordering::Relaxed),
         "minimize_to_tray" => state.minimize_to_tray.store(enabled, Ordering::Relaxed),
+        "hide_dock_when_closed" => state.hide_dock_when_closed.store(enabled, Ordering::Relaxed),
         "autostart" => {
             tokio::task::spawn_blocking(move || autostart::set_autostart(enabled))
                 .await
@@ -869,6 +872,7 @@ pub fn run() {
     let doh_pool_for_manage = doh_pool.clone();
     let tray_for_setup = managed_tray.clone();
     let state_for_window = app_state.clone();
+    let state_for_run = app_state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -879,17 +883,37 @@ pub fn run() {
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if state_for_window.minimize_to_tray.load(Ordering::Relaxed) {
-                    println!("[TRAY] Window close requested — hiding dashboard to menu bar tray (protection remains active).");
                     api.prevent_close();
-                    let _ = window.hide();
+                    let app_handle = window.app_handle().clone();
+                    let hide_dock = state_for_window
+                        .hide_dock_when_closed
+                        .load(Ordering::Relaxed);
+                    #[cfg(target_os = "macos")]
+                    if hide_dock {
+                        println!("[TRAY] Window closed — hiding Dock icon and unloading UI to free WebKit RAM (menu bar shield stays active).");
+                        let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    } else {
+                        println!("[TRAY] Window closed — unloading UI to free WebKit RAM (menu bar shield stays active).");
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = hide_dock;
+                    // Destroy the WebviewWindow so the WKWebView/WebKit renderer frees its RAM
+                    // immediately; tray::show_main_window recreates it on demand.
+                    let w = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = w.destroy();
+                    });
                 } else {
                     println!("[SHUTDOWN] Window close requested, restoring direct connection...");
+                    state_for_window.app_quitting.store(true, Ordering::Relaxed);
                     let _ = disable_system_proxy();
                     window.app_handle().exit(0);
                 }
             }
             if let tauri::WindowEvent::Destroyed = event {
-                let _ = disable_system_proxy();
+                if state_for_window.app_quitting.load(Ordering::Relaxed) {
+                    let _ = disable_system_proxy();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -981,7 +1005,9 @@ pub fn run() {
                 }
             });
 
-            async fn graceful_signal_shutdown(app: tauri::AppHandle) {
+            let sig_state = app_state.clone();
+            async fn graceful_signal_shutdown(app: tauri::AppHandle, state: Arc<AppState>) {
+                state.app_quitting.store(true, Ordering::Relaxed);
                 let _ = tokio::task::spawn_blocking(disable_system_proxy).await;
                 app.exit(0);
                 // Ensure prompt termination even if an idle headless/webview loop refuses to pump Exit
@@ -992,29 +1018,32 @@ pub fn run() {
             // Register graceful termination cleanup BEFORE configuring system proxies so even an
             // early SIGINT/SIGTERM/SIGHUP always restores every touched Wi-Fi / VPN proxy.
             let sig_int_app = app.handle().clone();
+            let sig_int_state = sig_state.clone();
             tauri::async_runtime::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    graceful_signal_shutdown(sig_int_app).await;
+                    graceful_signal_shutdown(sig_int_app, sig_int_state).await;
                 }
             });
 
             #[cfg(unix)]
             {
                 let sig_term_app = app.handle().clone();
+                let sig_term_state = sig_state.clone();
                 tauri::async_runtime::spawn(async move {
                     use tokio::signal::unix::{signal, SignalKind};
                     if let Ok(mut term) = signal(SignalKind::terminate()) {
                         term.recv().await;
-                        graceful_signal_shutdown(sig_term_app).await;
+                        graceful_signal_shutdown(sig_term_app, sig_term_state).await;
                     }
                 });
 
                 let sig_hup_app = app.handle().clone();
+                let sig_hup_state = sig_state.clone();
                 tauri::async_runtime::spawn(async move {
                     use tokio::signal::unix::{signal, SignalKind};
                     if let Ok(mut hup) = signal(SignalKind::hangup()) {
                         hup.recv().await;
-                        graceful_signal_shutdown(sig_hup_app).await;
+                        graceful_signal_shutdown(sig_hup_app, sig_hup_state).await;
                     }
                 });
             }
@@ -1128,20 +1157,24 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app_handle, event| match event {
+        .run(move |app_handle, event| match event {
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    if !window.is_visible().unwrap_or(false)
-                        || window.is_minimized().unwrap_or(false)
-                    {
-                        let _ = window.unminimize();
-                        let _ = window.show();
-                    }
-                    let _ = window.set_focus();
+                crate::tray::show_main_window(app_handle);
+            }
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                // Destroying the window to free WebKit RAM triggers ExitRequested when no windows
+                // remain; keep the background proxy/DNS/tray daemon running unless actually quitting.
+                if state_for_run.minimize_to_tray.load(Ordering::Relaxed)
+                    && !state_for_run.app_quitting.load(Ordering::Relaxed)
+                {
+                    api.prevent_exit();
+                } else {
+                    let _ = disable_system_proxy();
+                    println!("[SYSTEM] Reset OS proxy to direct connection on exit.");
                 }
             }
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            tauri::RunEvent::Exit => {
                 let _ = disable_system_proxy();
                 println!("[SYSTEM] Reset OS proxy to direct connection on exit.");
             }

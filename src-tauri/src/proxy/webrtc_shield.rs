@@ -41,8 +41,37 @@ static STUN_TURN_PORTS: &[u16] = &[
     19309,
 ];
 
+/// Known gaming / cloud-streaming hosts that legitimately require WebRTC STUN/TURN
+/// (e.g. Xbox Remote Play / xCloud, PlayStation Remote Play).
+static GAMING_WEBRTC_EXEMPT_DOMAINS: &[&str] = &[
+    "xboxlive.com",
+    "xbox.com",
+    "xboxservices.com",
+    "gamepass.com",
+    "xcloud.microsoft.com",
+    "playfabapi.com",
+    "playstation.net",
+    "playstation.com",
+    "nintendo.net",
+];
+
+/// Returns true if the host is a known cloud-gaming / remote-play endpoint that requires WebRTC.
+pub fn is_webrtc_gaming_exempt(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    GAMING_WEBRTC_EXEMPT_DOMAINS
+        .iter()
+        .any(|&d| clean == d || clean.ends_with(&format!(".{}", d)))
+}
+
 /// Returns true if the domain or port corresponds to a WebRTC STUN/TURN IP-discovery endpoint.
 pub fn is_webrtc_stun_target(host: &str, port: Option<u16>) -> Option<&'static str> {
+    if is_webrtc_gaming_exempt(host) {
+        return None;
+    }
+
     if let Some(p) = port {
         if STUN_TURN_PORTS.contains(&p) {
             return Some("WebRTC STUN/TURN Port");
@@ -90,5 +119,9 @@ mod tests {
         assert!(is_webrtc_stun_target("turn.cloudflare.com", Some(5349)).is_some());
         assert!(is_webrtc_stun_target("news.ycombinator.com", Some(443)).is_none());
         assert!(is_webrtc_stun_target("github.com", None).is_none());
+        // Xbox / PlayStation Remote Play WebRTC STUN/TURN must remain allowed
+        assert!(is_webrtc_stun_target("turn.xboxlive.com", Some(3478)).is_none());
+        assert!(is_webrtc_stun_target("relay.xcloud.microsoft.com", Some(5349)).is_none());
+        assert!(is_webrtc_stun_target("stun.playstation.net", Some(3478)).is_none());
     }
 }
